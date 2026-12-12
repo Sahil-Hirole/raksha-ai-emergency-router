@@ -1,0 +1,6 @@
+{
+  "name": "Raksha",
+  "description": "Phone-first AI emergency triage and hospital router with live Office Kit handoff to hospital command dashboards.",
+  "requestFramePermissions": ["microphone", "geolocation"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
