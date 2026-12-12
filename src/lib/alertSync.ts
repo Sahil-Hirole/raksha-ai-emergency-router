@@ -2,6 +2,41 @@ import { sortHospitalAlerts } from './hospitalRouter.ts';
 import type { HospitalAlert } from './types.ts';
 
 export const ALERTS_STORAGE_KEY = 'rakshaai_prealerts_v1';
+const BROADCAST_CHANNEL_NAME = 'rakshaai_alerts_sync';
+
+let cachedSseSupport: boolean | null = null;
+let pendingSseCheck: Promise<boolean> | null = null;
+
+async function checkSseSupport(): Promise<boolean> {
+  if (cachedSseSupport !== null) return cachedSseSupport;
+  if (pendingSseCheck) return pendingSseCheck;
+
+  pendingSseCheck = fetch('/api/health')
+    .then(async (res) => {
+      if (!res.ok) return false;
+      const data = (await res.json()) as { sse?: boolean };
+      return data?.sse === true;
+    })
+    .catch(() => false)
+    .then((supported) => {
+      cachedSseSupport = supported;
+      pendingSseCheck = null;
+      return supported;
+    });
+
+  return pendingSseCheck;
+}
+
+function notifyBroadcastChannel(alerts: HospitalAlert[] | null) {
+  if (typeof window === 'undefined' || typeof BroadcastChannel === 'undefined') return;
+  try {
+    const channel = new BroadcastChannel(BROADCAST_CHANNEL_NAME);
+    channel.postMessage({ type: alerts === null ? 'reset' : 'sync', alerts });
+    channel.close();
+  } catch {
+    // Ignore BroadcastChannel errors
+  }
+}
 
 export function readStoredAlerts(): HospitalAlert[] {
   if (typeof window === 'undefined' || !window.localStorage) return [];
@@ -28,30 +63,33 @@ export function writeStoredAlerts(alerts: HospitalAlert[]): void {
 }
 
 /**
- * Dispatches a new pre-alert both to localStorage (for instant same-device storage events)
- * and to the Express backend (for SSE cross-device/tab sync).
+ * Dispatches a new pre-alert both to localStorage/BroadcastChannel (same-device tabs)
+ * and to the Express backend when SSE persistence is available.
  */
 export async function sendHospitalPreAlert(alert: HospitalAlert): Promise<HospitalAlert[]> {
   const existing = readStoredAlerts().filter((a) => a.id !== alert.id);
   const nextLocal = sortHospitalAlerts([alert, ...existing]);
   writeStoredAlerts(nextLocal);
+  notifyBroadcastChannel(nextLocal);
 
-  try {
-    const res = await fetch('/api/prealerts', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ alert }),
-    });
-    if (res.ok) {
-      const data = await res.json();
-      if (Array.isArray(data?.alerts)) {
-        const merged = mergeAlertLists(data.alerts as HospitalAlert[], nextLocal);
-        writeStoredAlerts(merged);
-        return merged;
+  if (await checkSseSupport()) {
+    try {
+      const res = await fetch('/api/prealerts', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ alert }),
+      });
+      if (res.ok) {
+        const data = await res.json();
+        if (Array.isArray(data?.alerts)) {
+          const merged = mergeAlertLists(data.alerts as HospitalAlert[], nextLocal);
+          writeStoredAlerts(merged);
+          return merged;
+        }
       }
+    } catch {
+      // Keep localStorage copy even if network is offline
     }
-  } catch {
-    // Keep localStorage copy even if network is offline
   }
 
   return nextLocal;
@@ -64,21 +102,24 @@ export async function acknowledgeHospitalAlert(alertId: string): Promise<Hospita
       : a,
   );
   writeStoredAlerts(updatedLocal);
+  notifyBroadcastChannel(updatedLocal);
 
-  try {
-    const res = await fetch(`/api/prealerts/${encodeURIComponent(alertId)}/acknowledge`, {
-      method: 'POST',
-    });
-    if (res.ok) {
-      const data = await res.json();
-      if (Array.isArray(data?.alerts)) {
-        const merged = mergeAlertLists(data.alerts as HospitalAlert[], updatedLocal);
-        writeStoredAlerts(merged);
-        return merged;
+  if (await checkSseSupport()) {
+    try {
+      const res = await fetch(`/api/prealerts/${encodeURIComponent(alertId)}/acknowledge`, {
+        method: 'POST',
+      });
+      if (res.ok) {
+        const data = await res.json();
+        if (Array.isArray(data?.alerts)) {
+          const merged = mergeAlertLists(data.alerts as HospitalAlert[], updatedLocal);
+          writeStoredAlerts(merged);
+          return merged;
+        }
       }
+    } catch {
+      // Fallback to local update
     }
-  } catch {
-    // Fallback to local update
   }
 
   return sortHospitalAlerts(updatedLocal);
@@ -86,10 +127,13 @@ export async function acknowledgeHospitalAlert(alertId: string): Promise<Hospita
 
 export async function clearAllHospitalAlerts(): Promise<void> {
   writeStoredAlerts([]);
-  try {
-    await fetch('/api/reset', { method: 'POST' });
-  } catch {
-    // ignore network failure
+  notifyBroadcastChannel(null);
+  if (await checkSseSupport()) {
+    try {
+      await fetch('/api/reset', { method: 'POST' });
+    } catch {
+      // ignore network failure
+    }
   }
 }
 
@@ -111,27 +155,17 @@ export function mergeAlertLists(
 }
 
 /**
- * Subscribes to both localStorage `storage` events (same-device tabs)
- * and server SSE `/api/events` (cross-device / server-backed sync).
+ * Subscribes to localStorage `storage` events + BroadcastChannel (same-device tabs)
+ * and server SSE `/api/events` when the backend reports SSE support via `/api/health`.
  */
 export function subscribeToAlerts(
   onUpdate: (alerts: HospitalAlert[]) => void,
   onConnectionChange?: (connected: boolean) => void,
 ): () => void {
-  onUpdate(readStoredAlerts());
+  let cancelled = false;
+  let source: EventSource | null = null;
 
-  fetch('/api/alerts')
-    .then((res) => (res.ok ? res.json() : null))
-    .then((data) => {
-      if (Array.isArray(data?.alerts)) {
-        const merged = mergeAlertLists(data.alerts as HospitalAlert[], readStoredAlerts());
-        writeStoredAlerts(merged);
-        onUpdate(merged);
-      }
-    })
-    .catch(() => {
-      // ignore initial fetch error
-    });
+  onUpdate(readStoredAlerts());
 
   const handleStorage = (event: StorageEvent) => {
     if (event.key === ALERTS_STORAGE_KEY) {
@@ -140,36 +174,76 @@ export function subscribeToAlerts(
   };
   window.addEventListener('storage', handleStorage);
 
-  const source = new EventSource('/api/events');
-  const handleSse = (event: MessageEvent) => {
+  let channel: BroadcastChannel | null = null;
+  if (typeof BroadcastChannel !== 'undefined') {
     try {
-      const data = JSON.parse(event.data);
-      if (Array.isArray(data?.alerts)) {
-        const serverList = data.alerts as HospitalAlert[];
-        // If server was explicitly reset to empty, reflect reset when triggered by alerts_reset
-        if (event.type === 'alerts_reset') {
+      channel = new BroadcastChannel(BROADCAST_CHANNEL_NAME);
+      channel.onmessage = (msg) => {
+        if (msg.data?.type === 'reset') {
           writeStoredAlerts([]);
           onUpdate([]);
           return;
         }
-        const merged = mergeAlertLists(serverList, readStoredAlerts());
-        writeStoredAlerts(merged);
-        onUpdate(merged);
-      }
+        onUpdate(readStoredAlerts());
+      };
     } catch {
-      // ignore malformed payload
+      channel = null;
     }
-  };
+  }
 
-  source.onopen = () => onConnectionChange?.(true);
-  source.onerror = () => onConnectionChange?.(false);
-  source.addEventListener('alerts_update', handleSse);
-  source.addEventListener('prealert_created', handleSse);
-  source.addEventListener('prealert_acknowledged', handleSse);
-  source.addEventListener('alerts_reset', handleSse);
+  checkSseSupport().then((sseSupported) => {
+    if (cancelled) return;
+    if (!sseSupported) {
+      onConnectionChange?.(false);
+      return;
+    }
+
+    fetch('/api/alerts')
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data) => {
+        if (cancelled) return;
+        if (Array.isArray(data?.alerts)) {
+          const merged = mergeAlertLists(data.alerts as HospitalAlert[], readStoredAlerts());
+          writeStoredAlerts(merged);
+          onUpdate(merged);
+        }
+      })
+      .catch(() => {
+        // ignore initial fetch error
+      });
+
+    source = new EventSource('/api/events');
+    const handleSse = (event: MessageEvent) => {
+      try {
+        const data = JSON.parse(event.data);
+        if (Array.isArray(data?.alerts)) {
+          const serverList = data.alerts as HospitalAlert[];
+          if (event.type === 'alerts_reset') {
+            writeStoredAlerts([]);
+            onUpdate([]);
+            return;
+          }
+          const merged = mergeAlertLists(serverList, readStoredAlerts());
+          writeStoredAlerts(merged);
+          onUpdate(merged);
+        }
+      } catch {
+        // ignore malformed payload
+      }
+    };
+
+    source.onopen = () => onConnectionChange?.(true);
+    source.onerror = () => onConnectionChange?.(false);
+    source.addEventListener('alerts_update', handleSse);
+    source.addEventListener('prealert_created', handleSse);
+    source.addEventListener('prealert_acknowledged', handleSse);
+    source.addEventListener('alerts_reset', handleSse);
+  });
 
   return () => {
+    cancelled = true;
     window.removeEventListener('storage', handleStorage);
-    source.close();
+    channel?.close();
+    source?.close();
   };
 }
