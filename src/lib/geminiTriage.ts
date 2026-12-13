@@ -43,9 +43,11 @@ function extractJson(raw: string): Record<string, unknown> {
 export const TRIAGE_TIMEOUT_MS = 15000;
 
 export function getConfiguredTriageModels(): string[] {
-  const primary = process.env.GEMINI_MODEL_PRIMARY?.trim() || 'gemini-2.5-flash';
-  const fallback = process.env.GEMINI_MODEL_FALLBACK?.trim() || 'gemini-2.5-flash-lite';
-  return Array.from(new Set([primary, fallback]));
+  const primary = process.env.GEMINI_MODEL_PRIMARY?.trim() || 'gemini-3.5-flash-lite';
+  const fallback = process.env.GEMINI_MODEL_FALLBACK?.trim() || 'gemini-4-hydrogen';
+  return Array.from(
+    new Set([primary, fallback, 'gemini-3.5-flash-lite', 'gemini-4-hydrogen']),
+  );
 }
 
 function supportsThinkingLevelLow(model: string): boolean {

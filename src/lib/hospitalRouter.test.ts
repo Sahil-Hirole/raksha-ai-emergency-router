@@ -330,16 +330,16 @@ test('formats Gemini 429 RESOURCE_EXHAUSTED, 404 model errors, and 503 timeout e
   assert.equal(forbiddenFormatted.isAuthError, true);
 });
 
-test('uses gemini-2.5-flash and gemini-2.5-flash-lite defaults and supports env overrides', () => {
+test('uses gemini-3.5-flash-lite and gemini-4-hydrogen defaults and supports env overrides', () => {
   const prevPrimary = process.env.GEMINI_MODEL_PRIMARY;
   const prevFallback = process.env.GEMINI_MODEL_FALLBACK;
   delete process.env.GEMINI_MODEL_PRIMARY;
   delete process.env.GEMINI_MODEL_FALLBACK;
-  assert.deepEqual(getConfiguredTriageModels(), ['gemini-2.5-flash', 'gemini-2.5-flash-lite']);
+  assert.deepEqual(getConfiguredTriageModels(), ['gemini-3.5-flash-lite', 'gemini-4-hydrogen']);
 
-  process.env.GEMINI_MODEL_PRIMARY = 'gemini-2.5-pro';
-  process.env.GEMINI_MODEL_FALLBACK = 'gemini-2.5-flash';
-  assert.deepEqual(getConfiguredTriageModels(), ['gemini-2.5-pro', 'gemini-2.5-flash']);
+  process.env.GEMINI_MODEL_PRIMARY = 'gemini-4-hydrogen';
+  process.env.GEMINI_MODEL_FALLBACK = 'gemini-3.5-flash-lite';
+  assert.deepEqual(getConfiguredTriageModels(), ['gemini-4-hydrogen', 'gemini-3.5-flash-lite']);
 
   if (prevPrimary === undefined) delete process.env.GEMINI_MODEL_PRIMARY;
   else process.env.GEMINI_MODEL_PRIMARY = prevPrimary;
