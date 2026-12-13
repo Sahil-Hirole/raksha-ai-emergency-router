@@ -7,13 +7,34 @@ const BROADCAST_CHANNEL_NAME = 'rakshaai_alerts_sync';
 let cachedSseSupport: boolean | null = null;
 let pendingSseCheck: Promise<boolean> | null = null;
 
-async function checkSseSupport(): Promise<boolean> {
+export function isNoServerSyncStatus(status: number): boolean {
+  return status === 404 || status === 501;
+}
+
+export function resetSyncStateForTests(): void {
+  cachedSseSupport = null;
+  pendingSseCheck = null;
+}
+
+function disableServerSync(
+  onConnectionChange?: (connected: boolean) => void,
+  source?: EventSource | null,
+): void {
+  cachedSseSupport = false;
+  pendingSseCheck = null;
+  source?.close();
+  onConnectionChange?.(false);
+}
+
+export async function checkSseSupport(
+  fetchImpl: typeof fetch = fetch,
+): Promise<boolean> {
   if (cachedSseSupport !== null) return cachedSseSupport;
   if (pendingSseCheck) return pendingSseCheck;
 
-  pendingSseCheck = fetch('/api/health')
+  pendingSseCheck = fetchImpl('/api/health')
     .then(async (res) => {
-      if (!res.ok) return false;
+      if (isNoServerSyncStatus(res.status) || !res.ok) return false;
       const data = (await res.json()) as { sse?: boolean };
       return data?.sse === true;
     })
@@ -65,6 +86,7 @@ export function writeStoredAlerts(alerts: HospitalAlert[]): void {
 /**
  * Dispatches a new pre-alert both to localStorage/BroadcastChannel (same-device tabs)
  * and to the Express backend when SSE persistence is available.
+ * Silently treats 404/501 responses as no server sync available.
  */
 export async function sendHospitalPreAlert(alert: HospitalAlert): Promise<HospitalAlert[]> {
   const existing = readStoredAlerts().filter((a) => a.id !== alert.id);
@@ -79,6 +101,10 @@ export async function sendHospitalPreAlert(alert: HospitalAlert): Promise<Hospit
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ alert }),
       });
+      if (isNoServerSyncStatus(res.status)) {
+        disableServerSync();
+        return nextLocal;
+      }
       if (res.ok) {
         const data = await res.json();
         if (Array.isArray(data?.alerts)) {
@@ -109,6 +135,10 @@ export async function acknowledgeHospitalAlert(alertId: string): Promise<Hospita
       const res = await fetch(`/api/prealerts/${encodeURIComponent(alertId)}/acknowledge`, {
         method: 'POST',
       });
+      if (isNoServerSyncStatus(res.status)) {
+        disableServerSync();
+        return sortHospitalAlerts(updatedLocal);
+      }
       if (res.ok) {
         const data = await res.json();
         if (Array.isArray(data?.alerts)) {
@@ -130,7 +160,10 @@ export async function clearAllHospitalAlerts(): Promise<void> {
   notifyBroadcastChannel(null);
   if (await checkSseSupport()) {
     try {
-      await fetch('/api/reset', { method: 'POST' });
+      const res = await fetch('/api/reset', { method: 'POST' });
+      if (isNoServerSyncStatus(res.status)) {
+        disableServerSync();
+      }
     } catch {
       // ignore network failure
     }
@@ -199,7 +232,13 @@ export function subscribeToAlerts(
     }
 
     fetch('/api/alerts')
-      .then((res) => (res.ok ? res.json() : null))
+      .then((res) => {
+        if (isNoServerSyncStatus(res.status)) {
+          disableServerSync(onConnectionChange, source);
+          return null;
+        }
+        return res.ok ? res.json() : null;
+      })
       .then((data) => {
         if (cancelled) return;
         if (Array.isArray(data?.alerts)) {

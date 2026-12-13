@@ -1,5 +1,6 @@
 import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
 import { validateReportText } from './hospitalRouter.ts';
+import { buildOfflineFallbackTriage } from './offlineTriage.ts';
 import type { LanguageCode, TriageRecord, TriageSeverity } from './types.ts';
 
 const LANGUAGE_NAMES: Record<LanguageCode, string> = {
@@ -39,16 +40,42 @@ function extractJson(raw: string): Record<string, unknown> {
   }
 }
 
-function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T> {
+export const TRIAGE_TIMEOUT_MS = 15000;
+
+export function getConfiguredTriageModels(): string[] {
+  const primary = process.env.GEMINI_MODEL_PRIMARY?.trim() || 'gemini-2.5-flash';
+  const fallback = process.env.GEMINI_MODEL_FALLBACK?.trim() || 'gemini-2.5-flash-lite';
+  return Array.from(new Set([primary, fallback]));
+}
+
+function supportsThinkingLevelLow(model: string): boolean {
+  return /^(gemini-3|gemini-4)/i.test(model) && !/flash-lite/i.test(model);
+}
+
+function raceWithAbort<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
+  if (signal.aborted) {
+    return Promise.reject(
+      signal.reason instanceof Error
+        ? signal.reason
+        : new Error('AI triage request timed out after 15 seconds.'),
+    );
+  }
   return new Promise<T>((resolve, reject) => {
-    const timer = setTimeout(() => reject(new Error('503 Request timed out')), ms);
+    const onAbort = () => {
+      reject(
+        signal.reason instanceof Error
+          ? signal.reason
+          : new Error('AI triage request timed out after 15 seconds.'),
+      );
+    };
+    signal.addEventListener('abort', onAbort, { once: true });
     promise.then(
       (val) => {
-        clearTimeout(timer);
+        signal.removeEventListener('abort', onAbort);
         resolve(val);
       },
       (err) => {
-        clearTimeout(timer);
+        signal.removeEventListener('abort', onAbort);
         reject(err);
       },
     );
@@ -69,14 +96,16 @@ export interface FormattedTriageError {
   message: string;
   isQuotaError: boolean;
   isAuthError: boolean;
+  isModelError: boolean;
   retryAfterSeconds?: number;
 }
 
 export function formatGeminiTriageError(err: unknown): FormattedTriageError {
+  const errObj = typeof err === 'object' && err !== null ? (err as { status?: unknown; name?: unknown }) : null;
   const rawMsg =
     err instanceof Error ? err.message : typeof err === 'string' ? err : 'Unable to reach AI triage service.';
 
-  let code: number | undefined;
+  let code: number | undefined = typeof errObj?.status === 'number' ? errObj.status : undefined;
   let statusText = '';
   let apiMessage = rawMsg;
   let retryAfterSeconds: number | undefined;
@@ -93,7 +122,7 @@ export function formatGeminiTriageError(err: unknown): FormattedTriageError {
         };
       };
       if (parsed?.error) {
-        code = parsed.error.code;
+        if (typeof parsed.error.code === 'number') code = parsed.error.code;
         statusText = String(parsed.error.status ?? '');
         if (parsed.error.message) apiMessage = String(parsed.error.message);
         const retryEntry = parsed.error.details?.find((d) => typeof d?.retryDelay === 'string');
@@ -109,31 +138,69 @@ export function formatGeminiTriageError(err: unknown): FormattedTriageError {
 
   const lower = `${rawMsg} ${apiMessage} ${statusText}`.toLowerCase();
 
-  if (code === 403 || code === 400 && lower.includes('api_key_invalid') || lower.includes('permission_denied') || lower.includes('api key not valid')) {
+  if (
+    code === 401 ||
+    code === 403 ||
+    (code === 400 && lower.includes('api_key_invalid')) ||
+    lower.includes('unauthenticated') ||
+    lower.includes('permission_denied') ||
+    lower.includes('api key not valid')
+  ) {
     return {
-      httpStatus: 503,
-      message: 'Gemini API key is invalid or unauthorized. Please check GEMINI_API_KEY in Settings > Secrets.',
+      httpStatus: code === 401 ? 401 : 403,
+      message: 'Gemini API authentication failed (401/403). Verify GEMINI_API_KEY in your server environment.',
       isQuotaError: false,
       isAuthError: true,
+      isModelError: false,
     };
   }
 
-  if (code === 429 || lower.includes('resource_exhausted') || lower.includes('quota exceeded') || lower.includes('rate limit')) {
+  if (
+    code === 404 ||
+    lower.includes('not_found') ||
+    lower.includes('not found') ||
+    lower.includes('is not supported') ||
+    lower.includes('unsupported model')
+  ) {
+    return {
+      httpStatus: 404,
+      message: `Requested Gemini model is unavailable or unsupported (${apiMessage}).`,
+      isQuotaError: false,
+      isAuthError: false,
+      isModelError: true,
+    };
+  }
+
+  if (
+    code === 429 ||
+    lower.includes('resource_exhausted') ||
+    lower.includes('quota exceeded') ||
+    lower.includes('rate limit')
+  ) {
     return {
       httpStatus: 429,
-      message: 'AI triage request quota reached on the current API key tier. Wait a moment and tap Retry, or select a paid API key in Settings > Secrets.',
+      message: 'Gemini API rate or quota limit reached (429). Tap Retry shortly or upgrade your API plan.',
       isQuotaError: true,
       isAuthError: false,
+      isModelError: false,
       retryAfterSeconds,
     };
   }
 
-  if (code === 503 || lower.includes('timed out') || lower.includes('timeout')) {
+  if (
+    errObj?.name === 'AbortError' ||
+    code === 503 ||
+    code === 504 ||
+    lower.includes('timed out') ||
+    lower.includes('timeout') ||
+    lower.includes('aborted')
+  ) {
     return {
-      httpStatus: 503,
-      message: 'AI triage took too long to respond. Tap Retry to try again.',
+      httpStatus: 504,
+      message: 'AI triage request timed out after 15 seconds. Tap Retry to try again.',
       isQuotaError: false,
       isAuthError: false,
+      isModelError: false,
     };
   }
 
@@ -142,12 +209,16 @@ export function formatGeminiTriageError(err: unknown): FormattedTriageError {
     message: `AI triage could not complete (${apiMessage}). Tap Retry to try again.`,
     isQuotaError: false,
     isAuthError: false,
+    isModelError: false,
   };
 }
 
 export async function runEmergencyTriage(
   body: TriageRequestBody,
-): Promise<{ status: number; payload: { triage: TriageRecord } | { error: string } }> {
+): Promise<{
+  status: number;
+  payload: { triage: TriageRecord; warning?: string } | { error: string };
+}> {
   const rawText = typeof body?.text === 'string' ? body.text : '';
   const language = normalizeLanguage(body?.language);
   const patientName =
@@ -162,13 +233,19 @@ export async function runEmergencyTriage(
     };
   }
 
-  const apiKey = process.env.GEMINI_API_KEY;
+  const apiKey = process.env.GEMINI_API_KEY?.trim();
   if (!apiKey) {
+    const fallbackTriage = buildOfflineFallbackTriage({
+      text: rawText,
+      language,
+      patientName,
+      age,
+    });
     return {
-      status: 503,
+      status: 200,
       payload: {
-        error:
-          'GEMINI_API_KEY is not configured. Add it in your environment variables / Secrets panel to run AI triage.',
+        triage: fallbackTriage,
+        warning: 'GEMINI_API_KEY is not configured on the server; used offline rule-based triage.',
       },
     };
   }
@@ -257,79 +334,103 @@ export async function runEmergencyTriage(
     },
   };
 
-  const attempts: Array<{ model: string; useThinking: boolean; timeoutMs: number }> = [
-    { model: 'gemini-3.5-flash-lite', useThinking: false, timeoutMs: 12000 },
-    { model: 'gemini-4-hydrogen', useThinking: true, timeoutMs: 15000 },
-  ];
-
+  const configuredModels = getConfiguredTriageModels();
   const now = Date.now();
-  const activeAttempts = attempts.filter((a) => (modelCooldownUntil.get(a.model) ?? 0) <= now);
-  const attemptsToRun = activeAttempts.length > 0 ? activeAttempts : [attempts[0]];
+  const activeModels = configuredModels.filter((m) => (modelCooldownUntil.get(m) ?? 0) <= now);
+  const modelsToTry = activeModels.length > 0 ? activeModels : [configuredModels[0]];
+
+  const controller = new AbortController();
+  const timeoutTimer = setTimeout(() => {
+    controller.abort(new Error('AI triage request timed out after 15 seconds.'));
+  }, TRIAGE_TIMEOUT_MS);
 
   let lastError: unknown;
-  for (const attempt of attemptsToRun) {
-    try {
-      const result = await withTimeout(
-        ai.models.generateContent({
-          model: attempt.model,
-          contents: [prompt],
-          config: attempt.useThinking
-            ? { ...triageConfig, thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } }
-            : triageConfig,
-        }),
-        attempt.timeoutMs,
-      );
+  try {
+    for (const model of modelsToTry) {
+      if (controller.signal.aborted) break;
 
-      modelCooldownUntil.delete(attempt.model);
-      const parsed = extractJson(result.text ?? '{}');
-      const triage: TriageRecord = {
-        id: `CASE-${Date.now().toString(36).toUpperCase()}`,
-        patient_name:
-          patientName || String(parsed.patient_name ?? 'Unknown Patient').trim(),
-        age: age || String(parsed.age ?? 'Not specified').trim(),
-        symptoms: Array.isArray(parsed.symptoms)
-          ? parsed.symptoms.slice(0, 5).map(String)
-          : ['Symptom reported'],
-        severity: normalizeSeverity(parsed.severity),
-        likely_category: String(
-          parsed.likely_category ?? 'possible acute emergency',
-        ).trim(),
-        required_specialty: String(
-          parsed.required_specialty ?? 'Emergency',
-        ).trim(),
-        suggested_equipment: Array.isArray(parsed.suggested_equipment)
-          ? parsed.suggested_equipment.slice(0, 5).map(String)
-          : ['Emergency Triage Bay', 'Vital Signs Monitor'],
-        recommended_action: String(
-          parsed.recommended_action ??
-            'Proceed promptly to the nearest equipped emergency hospital or call 112.',
-        ).trim(),
-        english_summary: String(
-          parsed.english_summary ??
-            'Possible acute medical emergency requiring prompt emergency evaluation.',
-        ).trim(),
-        language,
-        raw_report: rawText.trim(),
-        created_at: new Date().toISOString(),
-      };
+      try {
+        const result = await raceWithAbort(
+          ai.models.generateContent({
+            model,
+            contents: [prompt],
+            config: {
+              ...triageConfig,
+              abortSignal: controller.signal,
+              ...(supportsThinkingLevelLow(model)
+                ? { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } }
+                : {}),
+            },
+          }),
+          controller.signal,
+        );
 
-      return { status: 200, payload: { triage } };
-    } catch (err) {
-      lastError = err;
-      const formatted = formatGeminiTriageError(err);
-      if (formatted.isQuotaError) {
-        const cooldownMs = Math.min(Math.max((formatted.retryAfterSeconds ?? 60) * 1000, 30000), 300000);
-        modelCooldownUntil.set(attempt.model, Date.now() + cooldownMs);
-      }
-      if (formatted.isAuthError) {
-        return { status: formatted.httpStatus, payload: { error: formatted.message } };
+        modelCooldownUntil.delete(model);
+        const parsed = extractJson(result.text ?? '{}');
+        const triage: TriageRecord = {
+          id: `CASE-${Date.now().toString(36).toUpperCase()}`,
+          patient_name:
+            patientName || String(parsed.patient_name ?? 'Unknown Patient').trim(),
+          age: age || String(parsed.age ?? 'Not specified').trim(),
+          symptoms: Array.isArray(parsed.symptoms)
+            ? parsed.symptoms.slice(0, 5).map(String)
+            : ['Symptom reported'],
+          severity: normalizeSeverity(parsed.severity),
+          likely_category: String(
+            parsed.likely_category ?? 'possible acute emergency',
+          ).trim(),
+          required_specialty: String(
+            parsed.required_specialty ?? 'Emergency',
+          ).trim(),
+          suggested_equipment: Array.isArray(parsed.suggested_equipment)
+            ? parsed.suggested_equipment.slice(0, 5).map(String)
+            : ['Emergency Triage Bay', 'Vital Signs Monitor'],
+          recommended_action: String(
+            parsed.recommended_action ??
+              'Proceed promptly to the nearest equipped emergency hospital or call 112.',
+          ).trim(),
+          english_summary: String(
+            parsed.english_summary ??
+              'Possible acute medical emergency requiring prompt emergency evaluation.',
+          ).trim(),
+          language,
+          raw_report: rawText.trim(),
+          created_at: new Date().toISOString(),
+          is_offline_fallback: false,
+        };
+
+        return { status: 200, payload: { triage } };
+      } catch (err) {
+        lastError = err;
+        const formatted = formatGeminiTriageError(err);
+        if (formatted.isQuotaError) {
+          const cooldownMs = Math.min(
+            Math.max((formatted.retryAfterSeconds ?? 60) * 1000, 30000),
+            300000,
+          );
+          modelCooldownUntil.set(model, Date.now() + cooldownMs);
+        }
+        if (formatted.isAuthError || controller.signal.aborted) {
+          break;
+        }
       }
     }
+  } finally {
+    clearTimeout(timeoutTimer);
   }
 
   const finalError = formatGeminiTriageError(lastError);
+  const fallbackTriage = buildOfflineFallbackTriage({
+    text: rawText,
+    language,
+    patientName,
+    age,
+  });
   return {
-    status: finalError.httpStatus,
-    payload: { error: finalError.message },
+    status: 200,
+    payload: {
+      triage: fallbackTriage,
+      warning: finalError.message,
+    },
   };
 }

@@ -23,8 +23,16 @@ React, Gemini API, Web Speech API, Geolocation API, Leaflet, OpenStreetMap
 ## Getting Started
 1. Clone the repo
 2. `npm install`
-3. Add your Gemini API key to a `.env` file: `VITE_GEMINI_API_KEY=your_key_here`
+3. Add your Gemini API key to a `.env` file: `GEMINI_API_KEY=your_key_here`
 4. `npm run dev`
+
+## Deploy
+Deploy the Express + Vite app on Render, Cloud Run, or any Node host:
+- **Build Command:** `npm install && npm run build`
+- **Start Command:** `npm start`
+- **Required Environment Variables:**
+  - `GEMINI_API_KEY` — your Google Gemini API key (server-side only)
+  - `NODE_ENV=production`
 
 ## Demo
 (Add demo video link and screenshots here)

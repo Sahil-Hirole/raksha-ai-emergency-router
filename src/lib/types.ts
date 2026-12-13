@@ -21,6 +21,7 @@ export interface TriageRecord extends TriageResult {
   language: LanguageCode;
   raw_report: string;
   created_at: string;
+  is_offline_fallback?: boolean;
 }
 
 export interface Coordinates {

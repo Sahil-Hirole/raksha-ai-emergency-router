@@ -27,6 +27,7 @@ import {
   rankHospitals,
   validateReportText,
 } from '../lib/hospitalRouter.ts';
+import { buildOfflineFallbackTriage } from '../lib/offlineTriage.ts';
 import {
   fetchNearbyOverpassHospitals,
   fetchOsrmRouteGeometry,
@@ -441,11 +442,12 @@ export const PhoneFlow: React.FC<PhoneFlowProps> = ({
     }
 
     setTriageError(null);
+    setTriageResult(null);
     setIsTriaging(true);
     setStep('triage');
 
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 25000);
+    const timer = setTimeout(() => controller.abort(), 15000);
 
     try {
       const res = await fetch('/api/triage', {
@@ -461,9 +463,11 @@ export const PhoneFlow: React.FC<PhoneFlowProps> = ({
       });
 
       const rawText = await res.text();
-      let data: { triage?: TriageRecord; error?: string } = {};
+      let data: { triage?: TriageRecord; error?: string; warning?: string } = {};
       try {
-        data = rawText ? (JSON.parse(rawText) as { triage?: TriageRecord; error?: string }) : {};
+        data = rawText
+          ? (JSON.parse(rawText) as { triage?: TriageRecord; error?: string; warning?: string })
+          : {};
       } catch {
         data = {};
       }
@@ -473,6 +477,9 @@ export const PhoneFlow: React.FC<PhoneFlowProps> = ({
       }
 
       const triage = data.triage;
+      if (triage.is_offline_fallback && data.warning) {
+        setTriageError(data.warning);
+      }
       setTriageResult(triage);
       setSelectedHospitalId('');
       setSentPreAlert(null);
@@ -480,11 +487,22 @@ export const PhoneFlow: React.FC<PhoneFlowProps> = ({
     } catch (err) {
       const msg =
         err instanceof Error && err.name === 'AbortError'
-          ? 'AI triage timed out. Tap Retry to try again.'
+          ? 'AI triage timed out after 15 seconds. Tap Retry to try again.'
           : err instanceof Error
             ? err.message
             : 'Unable to analyze emergency right now.';
       setTriageError(msg);
+
+      const offlineTriage = buildOfflineFallbackTriage({
+        text,
+        language,
+        patientName: overrideName ?? patientName,
+        age: overrideAge ?? age,
+      });
+      setTriageResult(offlineTriage);
+      setSelectedHospitalId('');
+      setSentPreAlert(null);
+      setFirstAidTopic(inferFirstAidTopic(offlineTriage, text));
     } finally {
       clearTimeout(timer);
       setIsTriaging(false);
@@ -929,7 +947,10 @@ export const PhoneFlow: React.FC<PhoneFlowProps> = ({
               </div>
 
               {isTriaging && (
-                <div className="bg-white rounded-2xl border border-slate-200 p-6 space-y-3">
+                <div
+                  data-testid="triage-loading"
+                  className="bg-white rounded-2xl border border-slate-200 p-6 space-y-3"
+                >
                   <div className="h-5 w-32 bg-slate-200 rounded animate-pulse" />
                   <div className="h-7 w-3/4 bg-slate-200 rounded animate-pulse" />
                   <div className="h-16 w-full bg-slate-100 rounded animate-pulse" />
@@ -940,7 +961,8 @@ export const PhoneFlow: React.FC<PhoneFlowProps> = ({
               {!isTriaging && triageError && (
                 <div
                   role="alert"
-                  className="bg-white rounded-2xl border border-rose-200 p-5 space-y-4"
+                  data-testid="triage-error-banner"
+                  className="bg-white rounded-2xl border border-rose-200 p-4 space-y-3"
                 >
                   <div className="flex items-start gap-2.5 text-rose-900">
                     <AlertTriangle className="w-5 h-5 shrink-0 mt-0.5 text-[#E11D48]" />
@@ -952,7 +974,7 @@ export const PhoneFlow: React.FC<PhoneFlowProps> = ({
                   <button
                     type="button"
                     onClick={() => runTriage()}
-                    className="w-full min-h-[48px] rounded-xl bg-[#0F172A] text-white text-sm font-semibold inline-flex items-center justify-center gap-2"
+                    className="w-full min-h-[44px] rounded-xl bg-[#0F172A] hover:bg-slate-800 text-white text-sm font-semibold inline-flex items-center justify-center gap-2 cursor-pointer"
                   >
                     <RefreshCw className="w-4 h-4" aria-hidden="true" />
                     {copy.retryBtn}
@@ -963,6 +985,18 @@ export const PhoneFlow: React.FC<PhoneFlowProps> = ({
               {!isTriaging && triageResult && (
                 <div className="space-y-4">
                   <div className="bg-white rounded-2xl border border-slate-200 p-4 space-y-4">
+                    {triageResult.is_offline_fallback && (
+                      <div
+                        data-testid="offline-triage-badge"
+                        className="rounded-xl border border-amber-300 bg-amber-50 px-3 py-2 text-xs font-semibold text-amber-950 flex items-center justify-between gap-2"
+                      >
+                        <span>Offline triage</span>
+                        <span className="text-[11px] font-normal text-amber-800">
+                          AI unavailable · Rule-based
+                        </span>
+                      </div>
+                    )}
+
                     {/* Severity Badge + Patient Meta */}
                     <div className="flex items-center justify-between gap-2 pb-3 border-b border-slate-100">
                       <span

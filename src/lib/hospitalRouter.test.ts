@@ -16,7 +16,16 @@ import {
   parseOverpassHospitals,
   type OverpassElement,
 } from './osmRouting.ts';
-import { formatGeminiTriageError } from './geminiTriage.ts';
+import {
+  formatGeminiTriageError,
+  getConfiguredTriageModels,
+} from './geminiTriage.ts';
+import {
+  checkSseSupport,
+  isNoServerSyncStatus,
+  resetSyncStateForTests,
+} from './alertSync.ts';
+import { buildOfflineFallbackTriage } from './offlineTriage.ts';
 import type { HospitalAlert } from './types.ts';
 
 test('validates emergency report text', () => {
@@ -280,7 +289,7 @@ test('sorts hospital dashboard alerts by severity first then shortest ETA', () =
   );
 });
 
-test('formats Gemini 429 RESOURCE_EXHAUSTED and 503 timeout errors cleanly', () => {
+test('formats Gemini 429 RESOURCE_EXHAUSTED, 404 model errors, and 503 timeout errors cleanly', () => {
   const quotaErr = new Error(
     JSON.stringify({
       error: {
@@ -297,8 +306,128 @@ test('formats Gemini 429 RESOURCE_EXHAUSTED and 503 timeout errors cleanly', () 
   assert.equal(formattedQuota.retryAfterSeconds, 5755);
   assert.ok(formattedQuota.message.includes('quota'));
 
+  const modelNotFound = formatGeminiTriageError(
+    Object.assign(new Error('models/foo is not found for API version v1beta'), { status: 404 }),
+  );
+  assert.equal(modelNotFound.httpStatus, 404);
+  assert.equal(modelNotFound.isModelError, true);
+
   const timeoutFormatted = formatGeminiTriageError(new Error('503 Request timed out'));
-  assert.equal(timeoutFormatted.httpStatus, 503);
+  assert.equal(timeoutFormatted.httpStatus, 504);
   assert.equal(timeoutFormatted.isQuotaError, false);
-  assert.ok(timeoutFormatted.message.includes('took too long'));
+  assert.ok(timeoutFormatted.message.includes('timed out'));
+
+  const authFormatted = formatGeminiTriageError(
+    Object.assign(new Error('API key invalid'), { status: 401 }),
+  );
+  assert.equal(authFormatted.httpStatus, 401);
+  assert.equal(authFormatted.isAuthError, true);
+
+  const forbiddenFormatted = formatGeminiTriageError(
+    Object.assign(new Error('PERMISSION_DENIED'), { status: 403 }),
+  );
+  assert.equal(forbiddenFormatted.httpStatus, 403);
+  assert.equal(forbiddenFormatted.isAuthError, true);
+});
+
+test('uses gemini-2.5-flash and gemini-2.5-flash-lite defaults and supports env overrides', () => {
+  const prevPrimary = process.env.GEMINI_MODEL_PRIMARY;
+  const prevFallback = process.env.GEMINI_MODEL_FALLBACK;
+  delete process.env.GEMINI_MODEL_PRIMARY;
+  delete process.env.GEMINI_MODEL_FALLBACK;
+  assert.deepEqual(getConfiguredTriageModels(), ['gemini-2.5-flash', 'gemini-2.5-flash-lite']);
+
+  process.env.GEMINI_MODEL_PRIMARY = 'gemini-2.5-pro';
+  process.env.GEMINI_MODEL_FALLBACK = 'gemini-2.5-flash';
+  assert.deepEqual(getConfiguredTriageModels(), ['gemini-2.5-pro', 'gemini-2.5-flash']);
+
+  if (prevPrimary === undefined) delete process.env.GEMINI_MODEL_PRIMARY;
+  else process.env.GEMINI_MODEL_PRIMARY = prevPrimary;
+  if (prevFallback === undefined) delete process.env.GEMINI_MODEL_FALLBACK;
+  else process.env.GEMINI_MODEL_FALLBACK = prevFallback;
+});
+
+test('builds rule-based offline fallback triage across chest pain, bleeding, burns, breathing, accident, unconscious, and stroke symptoms', () => {
+  const chest = buildOfflineFallbackTriage({
+    text: 'Severe chest pain radiating to left arm',
+    language: 'en',
+    patientName: 'Ramesh',
+    age: '58',
+  });
+  assert.equal(chest.is_offline_fallback, true);
+  assert.equal(chest.severity, 'critical');
+  assert.equal(chest.required_specialty, 'Cardiac');
+  assert.ok(chest.english_summary.startsWith('Offline rule-based triage (AI unavailable)'));
+
+  const stroke = buildOfflineFallbackTriage({
+    text: 'Sudden slurred speech and facial droop',
+    language: 'en',
+  });
+  assert.equal(stroke.is_offline_fallback, true);
+  assert.equal(stroke.severity, 'critical');
+  assert.equal(stroke.required_specialty, 'Neurology');
+
+  const unconscious = buildOfflineFallbackTriage({
+    text: 'Patient collapsed and is unconscious',
+    language: 'en',
+  });
+  assert.equal(unconscious.is_offline_fallback, true);
+  assert.equal(unconscious.severity, 'critical');
+  assert.equal(unconscious.required_specialty, 'Emergency');
+
+  const breathing = buildOfflineFallbackTriage({
+    text: 'Sudden breathing difficulty and wheezing',
+    language: 'en',
+  });
+  assert.equal(breathing.is_offline_fallback, true);
+  assert.equal(breathing.severity, 'critical');
+  assert.equal(breathing.required_specialty, 'Emergency');
+  assert.ok(breathing.likely_category.includes('breathing'));
+
+  const bleeding = buildOfflineFallbackTriage({
+    text: 'Heavy bleeding from leg cut in accident',
+    language: 'en',
+  });
+  assert.equal(bleeding.is_offline_fallback, true);
+  assert.equal(bleeding.severity, 'critical');
+  assert.equal(bleeding.required_specialty, 'Trauma');
+
+  const accident = buildOfflineFallbackTriage({
+    text: 'Bike crash with leg fracture',
+    language: 'en',
+  });
+  assert.equal(accident.is_offline_fallback, true);
+  assert.equal(accident.severity, 'critical');
+  assert.equal(accident.required_specialty, 'Trauma');
+
+  const burns = buildOfflineFallbackTriage({
+    text: 'Hot oil burn on forearm',
+    language: 'en',
+  });
+  assert.equal(burns.is_offline_fallback, true);
+  assert.equal(burns.severity, 'serious');
+  assert.equal(burns.required_specialty, 'Burns');
+});
+
+test('treats 404 and 501 responses silently as no server sync available', async () => {
+  assert.equal(isNoServerSyncStatus(404), true);
+  assert.equal(isNoServerSyncStatus(501), true);
+  assert.equal(isNoServerSyncStatus(200), false);
+
+  resetSyncStateForTests();
+  const sseFalse404 = await checkSseSupport(async () => new Response(null, { status: 404 }));
+  assert.equal(sseFalse404, false);
+
+  resetSyncStateForTests();
+  const sseFalseVercel = await checkSseSupport(async () =>
+    Response.json({ ok: true, sse: false }, { status: 200 }),
+  );
+  assert.equal(sseFalseVercel, false);
+
+  resetSyncStateForTests();
+  const sseTrueNode = await checkSseSupport(async () =>
+    Response.json({ ok: true, sse: true }, { status: 200 }),
+  );
+  assert.equal(sseTrueNode, true);
+  resetSyncStateForTests();
 });

@@ -180,6 +180,14 @@ export const HospitalDashboardPage: React.FC<HospitalDashboardPageProps> = ({
                           <span>Destination: {alert.hospital_name}</span>
                           <span aria-hidden="true">·</span>
                           <span>Language: {alert.triage.language.toUpperCase()}</span>
+                          {alert.triage.is_offline_fallback && (
+                            <>
+                              <span aria-hidden="true">·</span>
+                              <span className="font-semibold text-amber-800">
+                                Offline triage (AI unavailable)
+                              </span>
+                            </>
+                          )}
                         </div>
                         <h2 className="text-lg font-bold text-[#0F172A]">
                           {alert.triage.required_specialty} — {alert.triage.likely_category}
