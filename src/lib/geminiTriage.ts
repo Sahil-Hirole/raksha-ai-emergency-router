@@ -62,6 +62,89 @@ export interface TriageRequestBody {
   age?: unknown;
 }
 
+const modelCooldownUntil = new Map<string, number>();
+
+export interface FormattedTriageError {
+  httpStatus: number;
+  message: string;
+  isQuotaError: boolean;
+  isAuthError: boolean;
+  retryAfterSeconds?: number;
+}
+
+export function formatGeminiTriageError(err: unknown): FormattedTriageError {
+  const rawMsg =
+    err instanceof Error ? err.message : typeof err === 'string' ? err : 'Unable to reach AI triage service.';
+
+  let code: number | undefined;
+  let statusText = '';
+  let apiMessage = rawMsg;
+  let retryAfterSeconds: number | undefined;
+
+  const jsonStart = rawMsg.indexOf('{');
+  if (jsonStart !== -1) {
+    try {
+      const parsed = JSON.parse(rawMsg.slice(jsonStart)) as {
+        error?: {
+          code?: number;
+          status?: string;
+          message?: string;
+          details?: Array<{ retryDelay?: string }>;
+        };
+      };
+      if (parsed?.error) {
+        code = parsed.error.code;
+        statusText = String(parsed.error.status ?? '');
+        if (parsed.error.message) apiMessage = String(parsed.error.message);
+        const retryEntry = parsed.error.details?.find((d) => typeof d?.retryDelay === 'string');
+        if (retryEntry?.retryDelay) {
+          const match = retryEntry.retryDelay.match(/(\d+)/);
+          if (match) retryAfterSeconds = Number(match[1]);
+        }
+      }
+    } catch {
+      // keep rawMsg
+    }
+  }
+
+  const lower = `${rawMsg} ${apiMessage} ${statusText}`.toLowerCase();
+
+  if (code === 403 || code === 400 && lower.includes('api_key_invalid') || lower.includes('permission_denied') || lower.includes('api key not valid')) {
+    return {
+      httpStatus: 503,
+      message: 'Gemini API key is invalid or unauthorized. Please check GEMINI_API_KEY in Settings > Secrets.',
+      isQuotaError: false,
+      isAuthError: true,
+    };
+  }
+
+  if (code === 429 || lower.includes('resource_exhausted') || lower.includes('quota exceeded') || lower.includes('rate limit')) {
+    return {
+      httpStatus: 429,
+      message: 'AI triage request quota reached on the current API key tier. Wait a moment and tap Retry, or select a paid API key in Settings > Secrets.',
+      isQuotaError: true,
+      isAuthError: false,
+      retryAfterSeconds,
+    };
+  }
+
+  if (code === 503 || lower.includes('timed out') || lower.includes('timeout')) {
+    return {
+      httpStatus: 503,
+      message: 'AI triage took too long to respond. Tap Retry to try again.',
+      isQuotaError: false,
+      isAuthError: false,
+    };
+  }
+
+  return {
+    httpStatus: 502,
+    message: `AI triage could not complete (${apiMessage}). Tap Retry to try again.`,
+    isQuotaError: false,
+    isAuthError: false,
+  };
+}
+
 export async function runEmergencyTriage(
   body: TriageRequestBody,
 ): Promise<{ status: number; payload: { triage: TriageRecord } | { error: string } }> {
@@ -175,13 +258,16 @@ export async function runEmergencyTriage(
   };
 
   const attempts: Array<{ model: string; useThinking: boolean; timeoutMs: number }> = [
-    { model: 'gemini-4-hydrogen', useThinking: true, timeoutMs: 10000 },
-    { model: 'gemini-3.5-flash-lite', useThinking: false, timeoutMs: 10000 },
-    { model: 'gemini-4-hydrogen', useThinking: false, timeoutMs: 12000 },
+    { model: 'gemini-3.5-flash-lite', useThinking: false, timeoutMs: 12000 },
+    { model: 'gemini-4-hydrogen', useThinking: true, timeoutMs: 15000 },
   ];
 
+  const now = Date.now();
+  const activeAttempts = attempts.filter((a) => (modelCooldownUntil.get(a.model) ?? 0) <= now);
+  const attemptsToRun = activeAttempts.length > 0 ? activeAttempts : [attempts[0]];
+
   let lastError: unknown;
-  for (const attempt of attempts) {
+  for (const attempt of attemptsToRun) {
     try {
       const result = await withTimeout(
         ai.models.generateContent({
@@ -194,6 +280,7 @@ export async function runEmergencyTriage(
         attempt.timeoutMs,
       );
 
+      modelCooldownUntil.delete(attempt.model);
       const parsed = extractJson(result.text ?? '{}');
       const triage: TriageRecord = {
         id: `CASE-${Date.now().toString(36).toUpperCase()}`,
@@ -229,29 +316,20 @@ export async function runEmergencyTriage(
       return { status: 200, payload: { triage } };
     } catch (err) {
       lastError = err;
-      console.warn(
-        `Triage attempt failed (${attempt.model}):`,
-        err instanceof Error ? err.message : String(err),
-      );
+      const formatted = formatGeminiTriageError(err);
+      if (formatted.isQuotaError) {
+        const cooldownMs = Math.min(Math.max((formatted.retryAfterSeconds ?? 60) * 1000, 30000), 300000);
+        modelCooldownUntil.set(attempt.model, Date.now() + cooldownMs);
+      }
+      if (formatted.isAuthError) {
+        return { status: formatted.httpStatus, payload: { error: formatted.message } };
+      }
     }
   }
 
-  const rawMsg =
-    lastError instanceof Error ? lastError.message : 'Unable to reach AI triage service.';
-  let friendly = rawMsg;
-  try {
-    const parsedErr = JSON.parse(rawMsg);
-    if (parsedErr?.error?.message) {
-      friendly = String(parsedErr.error.message);
-    }
-  } catch {
-    // keep rawMsg
-  }
-
+  const finalError = formatGeminiTriageError(lastError);
   return {
-    status: 502,
-    payload: {
-      error: `AI triage could not complete (${friendly}). Tap Retry to try again.`,
-    },
+    status: finalError.httpStatus,
+    payload: { error: finalError.message },
   };
 }

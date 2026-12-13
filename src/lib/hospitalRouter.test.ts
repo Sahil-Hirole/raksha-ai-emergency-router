@@ -16,6 +16,7 @@ import {
   parseOverpassHospitals,
   type OverpassElement,
 } from './osmRouting.ts';
+import { formatGeminiTriageError } from './geminiTriage.ts';
 import type { HospitalAlert } from './types.ts';
 
 test('validates emergency report text', () => {
@@ -277,4 +278,27 @@ test('sorts hospital dashboard alerts by severity first then shortest ETA', () =
     sorted.map((s) => s.id),
     ['a-crit-fast', 'a-crit-slow', 'a-ser', 'a-mod'],
   );
+});
+
+test('formats Gemini 429 RESOURCE_EXHAUSTED and 503 timeout errors cleanly', () => {
+  const quotaErr = new Error(
+    JSON.stringify({
+      error: {
+        code: 429,
+        status: 'RESOURCE_EXHAUSTED',
+        message: 'You exceeded your current quota',
+        details: [{ retryDelay: '5755s' }],
+      },
+    }),
+  );
+  const formattedQuota = formatGeminiTriageError(quotaErr);
+  assert.equal(formattedQuota.httpStatus, 429);
+  assert.equal(formattedQuota.isQuotaError, true);
+  assert.equal(formattedQuota.retryAfterSeconds, 5755);
+  assert.ok(formattedQuota.message.includes('quota'));
+
+  const timeoutFormatted = formatGeminiTriageError(new Error('503 Request timed out'));
+  assert.equal(timeoutFormatted.httpStatus, 503);
+  assert.equal(timeoutFormatted.isQuotaError, false);
+  assert.ok(timeoutFormatted.message.includes('took too long'));
 });

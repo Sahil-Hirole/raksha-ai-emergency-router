@@ -444,6 +444,9 @@ export const PhoneFlow: React.FC<PhoneFlowProps> = ({
     setIsTriaging(true);
     setStep('triage');
 
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 25000);
+
     try {
       const res = await fetch('/api/triage', {
         method: 'POST',
@@ -454,22 +457,36 @@ export const PhoneFlow: React.FC<PhoneFlowProps> = ({
           patient_name: (overrideName ?? patientName).trim(),
           age: (overrideAge ?? age).trim(),
         }),
+        signal: controller.signal,
       });
-      const data = await res.json();
-      if (!res.ok) {
-        throw new Error(data?.error || 'AI triage failed.');
+
+      const rawText = await res.text();
+      let data: { triage?: TriageRecord; error?: string } = {};
+      try {
+        data = rawText ? (JSON.parse(rawText) as { triage?: TriageRecord; error?: string }) : {};
+      } catch {
+        data = {};
       }
 
-      const triage = data.triage as TriageRecord;
+      if (!res.ok || !data.triage) {
+        throw new Error(data?.error || `AI triage service returned ${res.status}.`);
+      }
+
+      const triage = data.triage;
       setTriageResult(triage);
       setSelectedHospitalId('');
       setSentPreAlert(null);
       setFirstAidTopic(inferFirstAidTopic(triage, text));
     } catch (err) {
-      setTriageError(
-        err instanceof Error ? err.message : 'Unable to analyze emergency right now.',
-      );
+      const msg =
+        err instanceof Error && err.name === 'AbortError'
+          ? 'AI triage timed out. Tap Retry to try again.'
+          : err instanceof Error
+            ? err.message
+            : 'Unable to analyze emergency right now.';
+      setTriageError(msg);
     } finally {
+      clearTimeout(timer);
       setIsTriaging(false);
     }
   };
