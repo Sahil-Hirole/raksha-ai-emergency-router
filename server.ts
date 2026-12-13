@@ -4,7 +4,12 @@ import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { runEmergencyTriage, type TriageRequestBody } from './src/lib/geminiTriage.ts';
+import {
+  checkAvailableGeminiModels,
+  getTriageEnvironmentInfo,
+  runEmergencyTriage,
+  type TriageRequestBody,
+} from './src/lib/geminiTriage.ts';
 import {
   DEFAULT_BENGALURU_COORDS,
   sortHospitalAlerts,
@@ -31,7 +36,17 @@ async function startServer() {
   app.use(express.json({ limit: '1mb' }));
 
   app.get('/api/health', (_req: Request, res: Response) => {
-    res.json({ ok: true, sse: true, timestamp: new Date().toISOString() });
+    res.json({
+      ok: true,
+      sse: true,
+      timestamp: new Date().toISOString(),
+      ...getTriageEnvironmentInfo(),
+    });
+  });
+
+  app.get('/api/models-check', async (_req: Request, res: Response) => {
+    const result = await checkAvailableGeminiModels();
+    res.status(result.status).json(result.payload);
   });
 
   app.get('/api/alerts', (_req: Request, res: Response) => {

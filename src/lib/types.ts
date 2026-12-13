@@ -2,6 +2,14 @@ export type LanguageCode = 'en' | 'hi' | 'kn' | 'te';
 
 export type TriageSeverity = 'critical' | 'serious' | 'moderate';
 
+export type TriageErrorCategory =
+  | 'missing_key'
+  | 'invalid_key'
+  | 'quota'
+  | 'model_not_found'
+  | 'timeout'
+  | 'network';
+
 export type FirstAidTopic = 'chest_pain' | 'bleeding' | 'burns' | 'choking';
 
 export interface TriageResult {

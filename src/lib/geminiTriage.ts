@@ -1,7 +1,17 @@
 import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
 import { validateReportText } from './hospitalRouter.ts';
 import { buildOfflineFallbackTriage } from './offlineTriage.ts';
-import type { LanguageCode, TriageRecord, TriageSeverity } from './types.ts';
+import type {
+  LanguageCode,
+  TriageErrorCategory,
+  TriageRecord,
+  TriageSeverity,
+} from './types.ts';
+
+export type { TriageErrorCategory };
+
+export const DEFAULT_PRIMARY_MODEL = 'gemini-3.5-flash-lite';
+export const DEFAULT_FALLBACK_MODEL = 'gemini-4-hydrogen';
 
 const LANGUAGE_NAMES: Record<LanguageCode, string> = {
   en: 'English',
@@ -9,6 +19,27 @@ const LANGUAGE_NAMES: Record<LanguageCode, string> = {
   kn: 'Kannada (Kannada script)',
   te: 'Telugu (Telugu script)',
 };
+
+export interface TriageEnvironmentInfo {
+  keyPresent: boolean;
+  modelPrimary: string;
+  modelFallback: string;
+  nodeEnv: string;
+}
+
+export function getTriageEnvironmentInfo(): TriageEnvironmentInfo {
+  return {
+    keyPresent: Boolean(process.env.GEMINI_API_KEY?.trim()),
+    modelPrimary: process.env.GEMINI_MODEL_PRIMARY?.trim() || DEFAULT_PRIMARY_MODEL,
+    modelFallback: process.env.GEMINI_MODEL_FALLBACK?.trim() || DEFAULT_FALLBACK_MODEL,
+    nodeEnv: process.env.NODE_ENV?.trim() || 'development',
+  };
+}
+
+export function getConfiguredTriageModels(): string[] {
+  const { modelPrimary, modelFallback } = getTriageEnvironmentInfo();
+  return Array.from(new Set([modelPrimary, modelFallback]));
+}
 
 export function normalizeLanguage(val: unknown): LanguageCode {
   if (val === 'hi' || val === 'kn' || val === 'te') return val;
@@ -20,6 +51,15 @@ function normalizeSeverity(val: unknown): TriageSeverity {
   if (lower === 'critical') return 'critical';
   if (lower === 'moderate') return 'moderate';
   return 'serious';
+}
+
+function sanitizeText(raw: string): string {
+  let clean = raw;
+  const key = process.env.GEMINI_API_KEY?.trim();
+  if (key && key.length >= 6) {
+    clean = clean.split(key).join('[REDACTED]');
+  }
+  return clean.replace(/AIza[0-9A-Za-z_-]{10,}/g, '[REDACTED]');
 }
 
 function extractJson(raw: string): Record<string, unknown> {
@@ -41,14 +81,6 @@ function extractJson(raw: string): Record<string, unknown> {
 }
 
 export const TRIAGE_TIMEOUT_MS = 15000;
-
-export function getConfiguredTriageModels(): string[] {
-  const primary = process.env.GEMINI_MODEL_PRIMARY?.trim() || 'gemini-3.5-flash-lite';
-  const fallback = process.env.GEMINI_MODEL_FALLBACK?.trim() || 'gemini-4-hydrogen';
-  return Array.from(
-    new Set([primary, fallback, 'gemini-3.5-flash-lite', 'gemini-4-hydrogen']),
-  );
-}
 
 function supportsThinkingLevelLow(model: string): boolean {
   return /^(gemini-3|gemini-4)/i.test(model) && !/flash-lite/i.test(model);
@@ -94,6 +126,7 @@ export interface TriageRequestBody {
 const modelCooldownUntil = new Map<string, number>();
 
 export interface FormattedTriageError {
+  category: Exclude<TriageErrorCategory, 'missing_key'>;
   httpStatus: number;
   message: string;
   isQuotaError: boolean;
@@ -102,10 +135,20 @@ export interface FormattedTriageError {
   retryAfterSeconds?: number;
 }
 
-export function formatGeminiTriageError(err: unknown): FormattedTriageError {
-  const errObj = typeof err === 'object' && err !== null ? (err as { status?: unknown; name?: unknown }) : null;
+export function formatGeminiTriageError(
+  err: unknown,
+  modelAttempted?: string,
+): FormattedTriageError {
+  const errObj =
+    typeof err === 'object' && err !== null
+      ? (err as { status?: unknown; name?: unknown; code?: unknown })
+      : null;
   const rawMsg =
-    err instanceof Error ? err.message : typeof err === 'string' ? err : 'Unable to reach AI triage service.';
+    err instanceof Error
+      ? err.message
+      : typeof err === 'string'
+        ? err
+        : 'Unable to reach AI triage service.';
 
   let code: number | undefined = typeof errObj?.status === 'number' ? errObj.status : undefined;
   let statusText = '';
@@ -127,7 +170,9 @@ export function formatGeminiTriageError(err: unknown): FormattedTriageError {
         if (typeof parsed.error.code === 'number') code = parsed.error.code;
         statusText = String(parsed.error.status ?? '');
         if (parsed.error.message) apiMessage = String(parsed.error.message);
-        const retryEntry = parsed.error.details?.find((d) => typeof d?.retryDelay === 'string');
+        const retryEntry = parsed.error.details?.find(
+          (d) => typeof d?.retryDelay === 'string',
+        );
         if (retryEntry?.retryDelay) {
           const match = retryEntry.retryDelay.match(/(\d+)/);
           if (match) retryAfterSeconds = Number(match[1]);
@@ -138,41 +183,54 @@ export function formatGeminiTriageError(err: unknown): FormattedTriageError {
     }
   }
 
-  const lower = `${rawMsg} ${apiMessage} ${statusText}`.toLowerCase();
+  const safeApiMessage = sanitizeText(apiMessage);
+  const errCodeStr = typeof errObj?.code === 'string' ? errObj.code : '';
+  const lower = `${rawMsg} ${apiMessage} ${statusText} ${errCodeStr}`.toLowerCase();
 
+  // Invalid / unauthorized key (never reports missing_key here; missing_key is only when env var is truly absent)
   if (
     code === 401 ||
     code === 403 ||
     (code === 400 && lower.includes('api_key_invalid')) ||
     lower.includes('unauthenticated') ||
     lower.includes('permission_denied') ||
-    lower.includes('api key not valid')
+    lower.includes('api key not valid') ||
+    lower.includes('api_key_invalid') ||
+    lower.includes('invalid api key')
   ) {
     return {
+      category: 'invalid_key',
       httpStatus: code === 401 ? 401 : 403,
-      message: 'Gemini API authentication failed (401/403). Verify GEMINI_API_KEY in your server environment.',
+      message:
+        'Gemini API key was rejected (401/403). Verify GEMINI_API_KEY in server configuration.',
       isQuotaError: false,
       isAuthError: true,
       isModelError: false,
     };
   }
 
+  // Model not found or retired/unsupported
   if (
     code === 404 ||
     lower.includes('not_found') ||
     lower.includes('not found') ||
+    lower.includes('no longer available') ||
     lower.includes('is not supported') ||
     lower.includes('unsupported model')
   ) {
     return {
+      category: 'model_not_found',
       httpStatus: 404,
-      message: `Requested Gemini model is unavailable or unsupported (${apiMessage}).`,
+      message: modelAttempted
+        ? `Gemini model "${modelAttempted}" was not found or is unavailable for this API key.`
+        : `Requested Gemini model was not found or is unavailable (${safeApiMessage}).`,
       isQuotaError: false,
       isAuthError: false,
       isModelError: true,
     };
   }
 
+  // Rate / quota exhausted
   if (
     code === 429 ||
     lower.includes('resource_exhausted') ||
@@ -180,8 +238,10 @@ export function formatGeminiTriageError(err: unknown): FormattedTriageError {
     lower.includes('rate limit')
   ) {
     return {
+      category: 'quota',
       httpStatus: 429,
-      message: 'Gemini API rate or quota limit reached (429). Tap Retry shortly or upgrade your API plan.',
+      message:
+        'Gemini API rate or quota limit reached (429). Wait briefly and tap Retry Analysis.',
       isQuotaError: true,
       isAuthError: false,
       isModelError: false,
@@ -189,37 +249,163 @@ export function formatGeminiTriageError(err: unknown): FormattedTriageError {
     };
   }
 
+  // Request timeout
   if (
     errObj?.name === 'AbortError' ||
-    code === 503 ||
     code === 504 ||
+    errCodeStr === 'ETIMEDOUT' ||
     lower.includes('timed out') ||
     lower.includes('timeout') ||
     lower.includes('aborted')
   ) {
     return {
+      category: 'timeout',
       httpStatus: 504,
-      message: 'AI triage request timed out after 15 seconds. Tap Retry to try again.',
+      message: 'AI triage request timed out after 15 seconds. Tap Retry Analysis to try again.',
       isQuotaError: false,
       isAuthError: false,
       isModelError: false,
     };
   }
 
+  // Network / connectivity / upstream failure
   return {
+    category: 'network',
     httpStatus: 502,
-    message: `AI triage could not complete (${apiMessage}). Tap Retry to try again.`,
+    message: `Network or upstream error contacting Gemini AI (${safeApiMessage}). Tap Retry Analysis to try again.`,
     isQuotaError: false,
     isAuthError: false,
     isModelError: false,
   };
 }
 
+export interface GeminiClientLike {
+  models: {
+    generateContent: (params: {
+      model: string;
+      contents: string[];
+      config: Record<string, unknown>;
+    }) => Promise<{ text?: string }>;
+    list?: (params?: { config?: { pageSize?: number } }) => Promise<AsyncIterable<{ name?: string }>>;
+  };
+}
+
+function createGeminiClient(apiKey: string): GoogleGenAI {
+  return new GoogleGenAI({
+    apiKey,
+    httpOptions: {
+      headers: {
+        'User-Agent': 'aistudio-build',
+      },
+    },
+  });
+}
+
+function stripModelsPrefix(name: string): string {
+  return name.replace(/^models\//i, '').trim();
+}
+
+export interface ModelsCheckResponse {
+  keyPresent: boolean;
+  modelPrimary?: string;
+  modelFallback?: string;
+  primaryAvailable?: boolean;
+  fallbackAvailable?: boolean;
+  availableCount?: number;
+  models?: string[];
+  errorCategory?: Exclude<TriageErrorCategory, 'missing_key'>;
+  error?: string;
+}
+
+export async function checkAvailableGeminiModels(deps?: {
+  client?: GeminiClientLike;
+}): Promise<{ status: number; payload: ModelsCheckResponse }> {
+  const { keyPresent, modelPrimary, modelFallback } = getTriageEnvironmentInfo();
+  const apiKey = process.env.GEMINI_API_KEY?.trim();
+
+  if (!keyPresent || !apiKey) {
+    console.warn('[RakshaAI Models Check]', { category: 'missing_key', model: 'none' });
+    return {
+      status: 200,
+      payload: { keyPresent: false },
+    };
+  }
+
+  const ai = deps?.client ?? createGeminiClient(apiKey);
+  if (!ai.models.list) {
+    return {
+      status: 500,
+      payload: {
+        keyPresent: true,
+        modelPrimary,
+        modelFallback,
+        primaryAvailable: false,
+        fallbackAvailable: false,
+        errorCategory: 'network',
+        error: 'Model listing is unavailable in the configured SDK client.',
+      },
+    };
+  }
+
+  try {
+    const pager = await ai.models.list({ config: { pageSize: 100 } });
+    const models: string[] = [];
+    for await (const item of pager) {
+      if (item?.name) {
+        models.push(stripModelsPrefix(item.name));
+      }
+    }
+
+    const availableSet = new Set(models.map((m) => m.toLowerCase()));
+    const primaryAvailable = availableSet.has(stripModelsPrefix(modelPrimary).toLowerCase());
+    const fallbackAvailable = availableSet.has(stripModelsPrefix(modelFallback).toLowerCase());
+
+    return {
+      status: 200,
+      payload: {
+        keyPresent: true,
+        modelPrimary,
+        modelFallback,
+        primaryAvailable,
+        fallbackAvailable,
+        availableCount: models.length,
+        models,
+      },
+    };
+  } catch (err) {
+    const formatted = formatGeminiTriageError(err);
+    console.error('[RakshaAI Models Check] failed', {
+      category: formatted.category,
+      model: modelPrimary,
+    });
+    return {
+      status: formatted.httpStatus,
+      payload: {
+        keyPresent: true,
+        modelPrimary,
+        modelFallback,
+        primaryAvailable: false,
+        fallbackAvailable: false,
+        errorCategory: formatted.category,
+        error: formatted.message,
+      },
+    };
+  }
+}
+
 export async function runEmergencyTriage(
   body: TriageRequestBody,
+  deps?: { client?: GeminiClientLike },
 ): Promise<{
   status: number;
-  payload: { triage: TriageRecord; warning?: string } | { error: string };
+  payload:
+    | {
+        triage: TriageRecord;
+        warning?: string;
+        errorCategory?: TriageErrorCategory;
+        attemptedModels?: string[];
+      }
+    | { error: string };
 }> {
   const rawText = typeof body?.text === 'string' ? body.text : '';
   const language = normalizeLanguage(body?.language);
@@ -236,7 +422,11 @@ export async function runEmergencyTriage(
   }
 
   const apiKey = process.env.GEMINI_API_KEY?.trim();
-  if (!apiKey) {
+  if (!apiKey && !deps?.client) {
+    console.warn('[RakshaAI Triage] failed', {
+      category: 'missing_key',
+      model: 'none',
+    });
     const fallbackTriage = buildOfflineFallbackTriage({
       text: rawText,
       language,
@@ -247,19 +437,14 @@ export async function runEmergencyTriage(
       status: 200,
       payload: {
         triage: fallbackTriage,
-        warning: 'GEMINI_API_KEY is not configured on the server; used offline rule-based triage.',
+        errorCategory: 'missing_key',
+        warning:
+          'GEMINI_API_KEY is missing on the server. Offline Rule-Based Triage was used instead.',
       },
     };
   }
 
-  const ai = new GoogleGenAI({
-    apiKey,
-    httpOptions: {
-      headers: {
-        'User-Agent': 'aistudio-build',
-      },
-    },
-  });
+  const ai = deps?.client ?? createGeminiClient(apiKey as string);
 
   const targetLanguageName = LANGUAGE_NAMES[language];
   const prompt =
@@ -339,7 +524,7 @@ export async function runEmergencyTriage(
   const configuredModels = getConfiguredTriageModels();
   const now = Date.now();
   const activeModels = configuredModels.filter((m) => (modelCooldownUntil.get(m) ?? 0) <= now);
-  const modelsToTry = activeModels.length > 0 ? activeModels : [configuredModels[0]];
+  const modelsToTry = activeModels.length > 0 ? activeModels : configuredModels;
 
   const controller = new AbortController();
   const timeoutTimer = setTimeout(() => {
@@ -347,9 +532,14 @@ export async function runEmergencyTriage(
   }, TRIAGE_TIMEOUT_MS);
 
   let lastError: unknown;
+  let lastModelAttempted: string | undefined;
+  const attemptedModels: string[] = [];
+
   try {
     for (const model of modelsToTry) {
       if (controller.signal.aborted) break;
+      lastModelAttempted = model;
+      attemptedModels.push(model);
 
       try {
         const result = await raceWithAbort(
@@ -404,7 +594,12 @@ export async function runEmergencyTriage(
         return { status: 200, payload: { triage } };
       } catch (err) {
         lastError = err;
-        const formatted = formatGeminiTriageError(err);
+        const formatted = formatGeminiTriageError(err, model);
+        console.error('[RakshaAI Triage] attempt failed', {
+          category: formatted.category,
+          model,
+        });
+
         if (formatted.isQuotaError) {
           const cooldownMs = Math.min(
             Math.max((formatted.retryAfterSeconds ?? 60) * 1000, 30000),
@@ -415,13 +610,14 @@ export async function runEmergencyTriage(
         if (formatted.isAuthError || controller.signal.aborted) {
           break;
         }
+        // For model_not_found, quota, or network, automatically proceed to fallback model
       }
     }
   } finally {
     clearTimeout(timeoutTimer);
   }
 
-  const finalError = formatGeminiTriageError(lastError);
+  const finalError = formatGeminiTriageError(lastError, lastModelAttempted);
   const fallbackTriage = buildOfflineFallbackTriage({
     text: rawText,
     language,
@@ -432,7 +628,9 @@ export async function runEmergencyTriage(
     status: 200,
     payload: {
       triage: fallbackTriage,
+      errorCategory: finalError.category,
       warning: finalError.message,
+      attemptedModels,
     },
   };
 }

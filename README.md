@@ -34,6 +34,8 @@ Deploy the Express + Vite app on Render, Cloud Run, or any Node host:
   - `GEMINI_API_KEY` — your Google Gemini API key (server-side only)
   - `NODE_ENV=production`
 
+> **Note on alert sync:** Pre-alerts streamed via SSE on the Express server are stored in memory on a single server instance and are lost on restart.
+
 ## Demo
 (Add demo video link and screenshots here)
 

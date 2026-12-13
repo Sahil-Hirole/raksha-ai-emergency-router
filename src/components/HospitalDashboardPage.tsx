@@ -184,7 +184,7 @@ export const HospitalDashboardPage: React.FC<HospitalDashboardPageProps> = ({
                             <>
                               <span aria-hidden="true">·</span>
                               <span className="font-semibold text-amber-800">
-                                Offline triage (AI unavailable)
+                                Offline Rule-Based Triage
                               </span>
                             </>
                           )}

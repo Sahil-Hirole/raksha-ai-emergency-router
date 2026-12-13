@@ -33,7 +33,7 @@ const OFFLINE_RULES: OfflineRule[] = [
     recommended_action:
       'Keep the person resting upright, loosen tight clothing, and proceed urgently to a cardiac-capable ER or call 112.',
     english_summary:
-      'Offline rule-based triage (AI unavailable): report mentions possible chest pain or cardiac symptoms requiring urgent ECG and cardiac evaluation.',
+      'Offline Rule-Based Triage: report mentions possible chest pain or cardiac symptoms requiring urgent ECG and cardiac evaluation.',
   },
   {
     id: 'stroke',
@@ -47,7 +47,7 @@ const OFFLINE_RULES: OfflineRule[] = [
     recommended_action:
       'Note the exact time symptoms started, keep the person lying safely on their side if drowsy, do not give food or water, and rush to a stroke-ready ER.',
     english_summary:
-      'Offline rule-based triage (AI unavailable): report indicates possible stroke symptoms requiring immediate neuroimaging and neurology evaluation.',
+      'Offline Rule-Based Triage: report indicates possible stroke symptoms requiring immediate neuroimaging and neurology evaluation.',
   },
   {
     id: 'unconscious',
@@ -61,7 +61,7 @@ const OFFLINE_RULES: OfflineRule[] = [
     recommended_action:
       'Check breathing, place in the recovery position if breathing normally, and call 112 or transport immediately to an emergency department.',
     english_summary:
-      'Offline rule-based triage (AI unavailable): patient reported as unconscious or unresponsive, requiring immediate airway and resuscitation assessment.',
+      'Offline Rule-Based Triage: patient reported as unconscious or unresponsive, requiring immediate airway and resuscitation assessment.',
   },
   {
     id: 'breathing',
@@ -75,7 +75,7 @@ const OFFLINE_RULES: OfflineRule[] = [
     recommended_action:
       'Help the person sit upright, loosen tight clothing around the neck/chest, and seek immediate emergency airway care or call 112.',
     english_summary:
-      'Offline rule-based triage (AI unavailable): report indicates possible breathing difficulty or airway compromise requiring immediate oxygen and respiratory evaluation.',
+      'Offline Rule-Based Triage: report indicates possible breathing difficulty or airway compromise requiring immediate oxygen and respiratory evaluation.',
   },
   {
     id: 'bleeding',
@@ -89,7 +89,7 @@ const OFFLINE_RULES: OfflineRule[] = [
     recommended_action:
       'Apply firm, continuous direct pressure with a clean cloth to any bleeding site and transport promptly to a trauma ER.',
     english_summary:
-      'Offline rule-based triage (AI unavailable): report indicates possible acute bleeding requiring rapid wound control and trauma stabilization.',
+      'Offline Rule-Based Triage: report indicates possible acute bleeding requiring rapid wound control and trauma stabilization.',
   },
   {
     id: 'burns',
@@ -103,7 +103,7 @@ const OFFLINE_RULES: OfflineRule[] = [
     recommended_action:
       'Cool the burn area gently with cool running water for 20 minutes (no ice or ointments) and proceed to a burn-equipped ER.',
     english_summary:
-      'Offline rule-based triage (AI unavailable): report mentions possible thermal or chemical burn requiring sterile wound management and fluid assessment.',
+      'Offline Rule-Based Triage: report mentions possible thermal or chemical burn requiring sterile wound management and fluid assessment.',
   },
   {
     id: 'accident',
@@ -117,7 +117,7 @@ const OFFLINE_RULES: OfflineRule[] = [
     recommended_action:
       'Keep the head and neck still if a fall or road crash occurred, control any visible bleeding, and move promptly to a trauma center.',
     english_summary:
-      'Offline rule-based triage (AI unavailable): report indicates possible road accident or blunt trauma requiring trauma bay evaluation.',
+      'Offline Rule-Based Triage: report indicates possible road accident or blunt trauma requiring trauma bay evaluation.',
   },
 ];
 
@@ -132,12 +132,12 @@ const GENERAL_FALLBACK_RULE: OfflineRule = {
   recommended_action:
     'Stay with the patient, monitor breathing and responsiveness, and proceed promptly to the nearest emergency department or call 112.',
   english_summary:
-    'Offline rule-based triage (AI unavailable): acute symptoms reported while AI triage was unavailable; immediate clinician triage recommended.',
+    'Offline Rule-Based Triage: acute symptoms reported while AI triage was unavailable; immediate clinician triage recommended.',
 };
 
 /**
  * Deterministic rule-based fallback triage for offline/AI-unavailable resilience.
- * Always tagged with `is_offline_fallback: true` and labeled "Offline rule-based triage (AI unavailable)".
+ * Always tagged with `is_offline_fallback: true` and labeled "Offline Rule-Based Triage".
  */
 export function buildOfflineFallbackTriage(params: {
   text: string;

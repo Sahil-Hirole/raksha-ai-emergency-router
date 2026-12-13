@@ -17,8 +17,12 @@ import {
   type OverpassElement,
 } from './osmRouting.ts';
 import {
+  checkAvailableGeminiModels,
   formatGeminiTriageError,
   getConfiguredTriageModels,
+  getTriageEnvironmentInfo,
+  runEmergencyTriage,
+  type GeminiClientLike,
 } from './geminiTriage.ts';
 import {
   checkSseSupport,
@@ -289,7 +293,7 @@ test('sorts hospital dashboard alerts by severity first then shortest ETA', () =
   );
 });
 
-test('formats Gemini 429 RESOURCE_EXHAUSTED, 404 model errors, and 503 timeout errors cleanly', () => {
+test('formats Gemini errors into distinct categories (invalid_key, quota, model_not_found, timeout, network)', () => {
   const quotaErr = new Error(
     JSON.stringify({
       error: {
@@ -300,7 +304,8 @@ test('formats Gemini 429 RESOURCE_EXHAUSTED, 404 model errors, and 503 timeout e
       },
     }),
   );
-  const formattedQuota = formatGeminiTriageError(quotaErr);
+  const formattedQuota = formatGeminiTriageError(quotaErr, 'gemini-3.5-flash-lite');
+  assert.equal(formattedQuota.category, 'quota');
   assert.equal(formattedQuota.httpStatus, 429);
   assert.equal(formattedQuota.isQuotaError, true);
   assert.equal(formattedQuota.retryAfterSeconds, 5755);
@@ -308,11 +313,14 @@ test('formats Gemini 429 RESOURCE_EXHAUSTED, 404 model errors, and 503 timeout e
 
   const modelNotFound = formatGeminiTriageError(
     Object.assign(new Error('models/foo is not found for API version v1beta'), { status: 404 }),
+    'foo',
   );
+  assert.equal(modelNotFound.category, 'model_not_found');
   assert.equal(modelNotFound.httpStatus, 404);
   assert.equal(modelNotFound.isModelError, true);
 
   const timeoutFormatted = formatGeminiTriageError(new Error('503 Request timed out'));
+  assert.equal(timeoutFormatted.category, 'timeout');
   assert.equal(timeoutFormatted.httpStatus, 504);
   assert.equal(timeoutFormatted.isQuotaError, false);
   assert.ok(timeoutFormatted.message.includes('timed out'));
@@ -320,14 +328,20 @@ test('formats Gemini 429 RESOURCE_EXHAUSTED, 404 model errors, and 503 timeout e
   const authFormatted = formatGeminiTriageError(
     Object.assign(new Error('API key invalid'), { status: 401 }),
   );
+  assert.equal(authFormatted.category, 'invalid_key');
   assert.equal(authFormatted.httpStatus, 401);
   assert.equal(authFormatted.isAuthError, true);
 
   const forbiddenFormatted = formatGeminiTriageError(
     Object.assign(new Error('PERMISSION_DENIED'), { status: 403 }),
   );
+  assert.equal(forbiddenFormatted.category, 'invalid_key');
   assert.equal(forbiddenFormatted.httpStatus, 403);
   assert.equal(forbiddenFormatted.isAuthError, true);
+
+  const networkFormatted = formatGeminiTriageError(new TypeError('fetch failed'));
+  assert.equal(networkFormatted.category, 'network');
+  assert.equal(networkFormatted.httpStatus, 502);
 });
 
 test('uses gemini-3.5-flash-lite and gemini-4-hydrogen defaults and supports env overrides', () => {
@@ -341,10 +355,101 @@ test('uses gemini-3.5-flash-lite and gemini-4-hydrogen defaults and supports env
   process.env.GEMINI_MODEL_FALLBACK = 'gemini-3.5-flash-lite';
   assert.deepEqual(getConfiguredTriageModels(), ['gemini-4-hydrogen', 'gemini-3.5-flash-lite']);
 
+  const envInfo = getTriageEnvironmentInfo();
+  assert.equal(envInfo.modelPrimary, 'gemini-4-hydrogen');
+  assert.equal(envInfo.modelFallback, 'gemini-3.5-flash-lite');
+
   if (prevPrimary === undefined) delete process.env.GEMINI_MODEL_PRIMARY;
   else process.env.GEMINI_MODEL_PRIMARY = prevPrimary;
   if (prevFallback === undefined) delete process.env.GEMINI_MODEL_FALLBACK;
   else process.env.GEMINI_MODEL_FALLBACK = prevFallback;
+});
+
+test('reports missing_key only when GEMINI_API_KEY is absent and tries fallback model when primary returns not found', async () => {
+  const prevKey = process.env.GEMINI_API_KEY;
+  const prevPrimary = process.env.GEMINI_MODEL_PRIMARY;
+  const prevFallback = process.env.GEMINI_MODEL_FALLBACK;
+
+  try {
+    delete process.env.GEMINI_API_KEY;
+    const missingRes = await runEmergencyTriage({ text: 'Severe chest pain', language: 'en' });
+    assert.equal(missingRes.status, 200);
+    assert.ok('errorCategory' in missingRes.payload && missingRes.payload.errorCategory === 'missing_key');
+    assert.ok('triage' in missingRes.payload && missingRes.payload.triage.is_offline_fallback === true);
+
+    const missingModels = await checkAvailableGeminiModels();
+    assert.deepEqual(missingModels.payload, { keyPresent: false });
+
+    process.env.GEMINI_API_KEY = 'fake-test-key-should-never-echo';
+    process.env.GEMINI_MODEL_PRIMARY = 'retired-primary-model';
+    process.env.GEMINI_MODEL_FALLBACK = 'gemini-4-hydrogen';
+
+    const attempted: string[] = [];
+    const mockClientSuccessOnFallback: GeminiClientLike = {
+      models: {
+        async generateContent({ model }) {
+          attempted.push(model);
+          if (model === 'retired-primary-model') {
+            throw Object.assign(new Error('models/retired-primary-model is not found'), { status: 404 });
+          }
+          return {
+            text: JSON.stringify({
+              patient_name: 'Ramesh',
+              age: '58',
+              symptoms: ['chest pain'],
+              severity: 'critical',
+              likely_category: 'possible cardiac emergency',
+              required_specialty: 'Cardiac',
+              suggested_equipment: ['ECG'],
+              recommended_action: 'Go to ER',
+              english_summary: 'Possible cardiac emergency.',
+            }),
+          };
+        },
+        async list() {
+          return (async function* () {
+            yield { name: 'models/gemini-4-hydrogen' };
+          })();
+        },
+      },
+    };
+
+    const fallbackSuccess = await runEmergencyTriage(
+      { text: 'Severe chest pain', language: 'en' },
+      { client: mockClientSuccessOnFallback },
+    );
+    assert.deepEqual(attempted, ['retired-primary-model', 'gemini-4-hydrogen']);
+    assert.ok('triage' in fallbackSuccess.payload);
+    assert.equal(fallbackSuccess.payload.triage.is_offline_fallback, false);
+
+    const modelsCheck = await checkAvailableGeminiModels({ client: mockClientSuccessOnFallback });
+    assert.equal(modelsCheck.payload.keyPresent, true);
+    assert.equal(modelsCheck.payload.primaryAvailable, false);
+    assert.equal(modelsCheck.payload.fallbackAvailable, true);
+    assert.ok(!JSON.stringify(modelsCheck.payload).includes('fake-test-key-should-never-echo'));
+
+    const mockClientBothNotFound: GeminiClientLike = {
+      models: {
+        async generateContent({ model }) {
+          throw Object.assign(new Error(`models/${model} is not found`), { status: 404 });
+        },
+      },
+    };
+    const offlineAfterBoth = await runEmergencyTriage(
+      { text: 'Severe chest pain', language: 'en' },
+      { client: mockClientBothNotFound },
+    );
+    assert.ok('triage' in offlineAfterBoth.payload);
+    assert.equal(offlineAfterBoth.payload.triage.is_offline_fallback, true);
+    assert.equal(offlineAfterBoth.payload.errorCategory, 'model_not_found');
+  } finally {
+    if (prevKey === undefined) delete process.env.GEMINI_API_KEY;
+    else process.env.GEMINI_API_KEY = prevKey;
+    if (prevPrimary === undefined) delete process.env.GEMINI_MODEL_PRIMARY;
+    else process.env.GEMINI_MODEL_PRIMARY = prevPrimary;
+    if (prevFallback === undefined) delete process.env.GEMINI_MODEL_FALLBACK;
+    else process.env.GEMINI_MODEL_FALLBACK = prevFallback;
+  }
 });
 
 test('builds rule-based offline fallback triage across chest pain, bleeding, burns, breathing, accident, unconscious, and stroke symptoms', () => {
@@ -357,7 +462,7 @@ test('builds rule-based offline fallback triage across chest pain, bleeding, bur
   assert.equal(chest.is_offline_fallback, true);
   assert.equal(chest.severity, 'critical');
   assert.equal(chest.required_specialty, 'Cardiac');
-  assert.ok(chest.english_summary.startsWith('Offline rule-based triage (AI unavailable)'));
+  assert.ok(chest.english_summary.startsWith('Offline Rule-Based Triage'));
 
   const stroke = buildOfflineFallbackTriage({
     text: 'Sudden slurred speech and facial droop',

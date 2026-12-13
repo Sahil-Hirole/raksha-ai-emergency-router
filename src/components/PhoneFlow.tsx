@@ -48,6 +48,7 @@ import type {
   HospitalAlert,
   HospitalDataSource,
   LanguageCode,
+  TriageErrorCategory,
   TriageRecord,
 } from '../lib/types.ts';
 import { LeafletRouteMap } from './LeafletRouteMap.tsx';
@@ -94,6 +95,15 @@ interface PhoneFlowProps {
 
 const CONTACT_STORAGE_KEY = 'rakshaai_emergency_contact_v1';
 
+const TRIAGE_ERROR_TITLES: Record<TriageErrorCategory, string> = {
+  missing_key: 'Server API Key Missing',
+  invalid_key: 'Invalid Gemini API Key',
+  quota: 'Gemini API Quota Reached',
+  model_not_found: 'Gemini Model Not Found',
+  timeout: 'AI Triage Timed Out',
+  network: 'Network Connection Error',
+};
+
 export const PhoneFlow: React.FC<PhoneFlowProps> = ({
   initialStep = 'home',
   initialLanguage = 'en',
@@ -125,6 +135,9 @@ export const PhoneFlow: React.FC<PhoneFlowProps> = ({
   // Step 3: AI Triage state
   const [isTriaging, setIsTriaging] = useState(false);
   const [triageError, setTriageError] = useState<string | null>(null);
+  const [triageErrorCategory, setTriageErrorCategory] = useState<TriageErrorCategory | null>(
+    null,
+  );
   const [triageResult, setTriageResult] = useState<TriageRecord | null>(null);
 
   // Step 4: Live Overpass Hospitals, OSRM Routing & Geolocation
@@ -437,11 +450,13 @@ export const PhoneFlow: React.FC<PhoneFlowProps> = ({
     const text = overrideText ?? reportText;
     const check = validateReportText(text);
     if (!check.valid) {
+      setTriageErrorCategory(null);
       setTriageError(check.reason ?? 'Please enter what happened.');
       return;
     }
 
     setTriageError(null);
+    setTriageErrorCategory(null);
     setTriageResult(null);
     setIsTriaging(true);
     setStep('triage');
@@ -463,21 +478,36 @@ export const PhoneFlow: React.FC<PhoneFlowProps> = ({
       });
 
       const rawText = await res.text();
-      let data: { triage?: TriageRecord; error?: string; warning?: string } = {};
+      let data: {
+        triage?: TriageRecord;
+        error?: string;
+        warning?: string;
+        errorCategory?: TriageErrorCategory;
+      } = {};
       try {
         data = rawText
-          ? (JSON.parse(rawText) as { triage?: TriageRecord; error?: string; warning?: string })
+          ? (JSON.parse(rawText) as {
+              triage?: TriageRecord;
+              error?: string;
+              warning?: string;
+              errorCategory?: TriageErrorCategory;
+            })
           : {};
       } catch {
         data = {};
       }
 
       if (!res.ok || !data.triage) {
-        throw new Error(data?.error || `AI triage service returned ${res.status}.`);
+        const apiErr = new Error(data?.error || `AI triage service returned ${res.status}.`) as Error & {
+          errorCategory?: TriageErrorCategory;
+        };
+        apiErr.errorCategory = data.errorCategory ?? (res.status >= 500 ? 'network' : undefined);
+        throw apiErr;
       }
 
       const triage = data.triage;
       if (triage.is_offline_fallback && data.warning) {
+        setTriageErrorCategory(data.errorCategory ?? null);
         setTriageError(data.warning);
       }
       setTriageResult(triage);
@@ -485,12 +515,25 @@ export const PhoneFlow: React.FC<PhoneFlowProps> = ({
       setSentPreAlert(null);
       setFirstAidTopic(inferFirstAidTopic(triage, text));
     } catch (err) {
-      const msg =
-        err instanceof Error && err.name === 'AbortError'
-          ? 'AI triage timed out after 15 seconds. Tap Retry to try again.'
-          : err instanceof Error
-            ? err.message
-            : 'Unable to analyze emergency right now.';
+      const errWithCategory = err as Error & { errorCategory?: TriageErrorCategory };
+      let category: TriageErrorCategory = errWithCategory?.errorCategory ?? 'network';
+      let msg = 'Unable to analyze emergency right now.';
+
+      if (err instanceof Error && err.name === 'AbortError') {
+        category = 'timeout';
+        msg = 'Gemini AI request timed out after 15 seconds. Tap Retry Analysis to try again.';
+      } else if (
+        err instanceof TypeError ||
+        (typeof navigator !== 'undefined' && navigator.onLine === false)
+      ) {
+        category = 'network';
+        msg =
+          'Network error reaching the AI triage service. Check your connection and tap Retry Analysis.';
+      } else if (err instanceof Error && err.message) {
+        msg = err.message;
+      }
+
+      setTriageErrorCategory(category);
       setTriageError(msg);
 
       const offlineTriage = buildOfflineFallbackTriage({
@@ -962,12 +1005,17 @@ export const PhoneFlow: React.FC<PhoneFlowProps> = ({
                 <div
                   role="alert"
                   data-testid="triage-error-banner"
+                  data-error-category={triageErrorCategory ?? 'unknown'}
                   className="bg-white rounded-2xl border border-rose-200 p-4 space-y-3"
                 >
                   <div className="flex items-start gap-2.5 text-rose-900">
                     <AlertTriangle className="w-5 h-5 shrink-0 mt-0.5 text-[#E11D48]" />
                     <div className="space-y-1">
-                      <p className="text-sm font-bold">Could not complete AI triage</p>
+                      <p className="text-sm font-bold">
+                        {triageErrorCategory
+                          ? TRIAGE_ERROR_TITLES[triageErrorCategory]
+                          : 'Could not complete AI triage'}
+                      </p>
                       <p className="text-xs text-rose-800">{triageError}</p>
                     </div>
                   </div>
@@ -990,9 +1038,9 @@ export const PhoneFlow: React.FC<PhoneFlowProps> = ({
                         data-testid="offline-triage-badge"
                         className="rounded-xl border border-amber-300 bg-amber-50 px-3 py-2 text-xs font-semibold text-amber-950 flex items-center justify-between gap-2"
                       >
-                        <span>Offline triage</span>
+                        <span>Offline Rule-Based Triage</span>
                         <span className="text-[11px] font-normal text-amber-800">
-                          AI unavailable · Rule-based
+                          AI unavailable
                         </span>
                       </div>
                     )}
