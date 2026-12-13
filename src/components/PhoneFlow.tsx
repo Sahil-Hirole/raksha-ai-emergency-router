@@ -77,14 +77,29 @@ interface DeviceMotionConstructorWithPermission {
 }
 
 interface PhoneFlowProps {
+  initialStep?: FlowStep;
+  initialLanguage?: LanguageCode;
+  onLanguageChange?: (lang: LanguageCode) => void;
+  onBackToHero?: () => void;
   onNavigateDashboard: () => void;
 }
 
 const CONTACT_STORAGE_KEY = 'rakshaai_emergency_contact_v1';
 
-export const PhoneFlow: React.FC<PhoneFlowProps> = ({ onNavigateDashboard }) => {
-  const [step, setStep] = useState<FlowStep>('home');
-  const [language, setLanguage] = useState<LanguageCode>('en');
+export const PhoneFlow: React.FC<PhoneFlowProps> = ({
+  initialStep = 'home',
+  initialLanguage = 'en',
+  onLanguageChange,
+  onBackToHero,
+  onNavigateDashboard,
+}) => {
+  const [step, setStep] = useState<FlowStep>(initialStep);
+  const [language, setLanguage] = useState<LanguageCode>(initialLanguage);
+
+  const handleSetLanguage = (nextLang: LanguageCode) => {
+    setLanguage(nextLang);
+    onLanguageChange?.(nextLang);
+  };
 
   // Step 2: Report inputs
   const [reportText, setReportText] = useState('');
@@ -372,6 +387,14 @@ export const PhoneFlow: React.FC<PhoneFlowProps> = ({ onNavigateDashboard }) => 
   const stepIndex = stepOrder.indexOf(step);
 
   const goBack = () => {
+    if (step === 'report' && onBackToHero) {
+      onBackToHero();
+      return;
+    }
+    if (step === 'home' && onBackToHero) {
+      onBackToHero();
+      return;
+    }
     if (stepIndex > 0) {
       setStep(stepOrder[stepIndex - 1]);
     }
@@ -380,7 +403,7 @@ export const PhoneFlow: React.FC<PhoneFlowProps> = ({ onNavigateDashboard }) => 
   const activeGuide = STATIC_FIRST_AID_GUIDES[firstAidTopic];
 
   return (
-    <div className="min-h-screen bg-[#E2E8F0]/60 py-0 sm:py-6 px-0 sm:px-4 flex flex-col items-center">
+    <div className="min-h-screen bg-[#E2E8F0] py-0 sm:py-6 px-0 sm:px-4 flex flex-col items-center">
       {/* Mobile-First Shell (max-width 430px centered on desktop) */}
       <div className="w-full max-w-[430px] min-h-screen sm:min-h-[780px] bg-[#F8FAFC] text-[#0F172A] sm:rounded-[28px] sm:border sm:border-slate-300 sm:shadow-xl overflow-hidden flex flex-col">
         {/* Top Prototype Safety Banner */}
@@ -400,7 +423,7 @@ export const PhoneFlow: React.FC<PhoneFlowProps> = ({ onNavigateDashboard }) => 
         {/* App Navigation Header */}
         <header className="bg-white border-b border-slate-200 px-4 py-3 flex items-center justify-between gap-2">
           <div className="flex items-center gap-2 min-w-0">
-            {step !== 'home' && (
+            {(step !== 'home' || Boolean(onBackToHero)) && (
               <button
                 type="button"
                 onClick={goBack}
@@ -493,7 +516,7 @@ export const PhoneFlow: React.FC<PhoneFlowProps> = ({ onNavigateDashboard }) => 
                     <button
                       key={opt.code}
                       type="button"
-                      onClick={() => setLanguage(opt.code)}
+                      onClick={() => handleSetLanguage(opt.code)}
                       className={`min-h-[48px] px-3 py-2 rounded-xl border text-left transition-colors ${
                         language === opt.code
                           ? 'bg-[#0F172A] border-[#0F172A] text-white'
@@ -585,11 +608,35 @@ export const PhoneFlow: React.FC<PhoneFlowProps> = ({ onNavigateDashboard }) => 
           {/* 2. REPORT */}
           {step === 'report' && (
             <div className="space-y-4" data-testid="screen-report">
-              <div>
-                <h1 className="font-display text-2xl font-bold text-[#0F172A]">
-                  {copy.reportHeading}
-                </h1>
-                <p className="text-sm text-slate-600 mt-0.5">{copy.reportSubheading}</p>
+              <div className="flex items-center justify-between gap-2">
+                <div>
+                  <h1 className="font-display text-2xl font-bold text-[#0F172A]">
+                    {copy.reportHeading}
+                  </h1>
+                  <p className="text-sm text-slate-600 mt-0.5">{copy.reportSubheading}</p>
+                </div>
+              </div>
+
+              {/* Compact Language Selector */}
+              <div
+                role="group"
+                aria-label="Report language selector"
+                className="grid grid-cols-4 gap-1.5"
+              >
+                {LANGUAGE_OPTIONS.map((opt) => (
+                  <button
+                    key={opt.code}
+                    type="button"
+                    onClick={() => handleSetLanguage(opt.code)}
+                    className={`min-h-[38px] px-2 py-1 rounded-lg border text-xs font-semibold transition-colors cursor-pointer whitespace-nowrap truncate ${
+                      language === opt.code
+                        ? 'bg-[#0F172A] border-[#0F172A] text-white'
+                        : 'bg-white border-slate-200 text-[#0F172A] hover:bg-slate-100'
+                    }`}
+                  >
+                    {opt.nativeLabel}
+                  </button>
+                ))}
               </div>
 
               {/* Large Microphone Button */}
