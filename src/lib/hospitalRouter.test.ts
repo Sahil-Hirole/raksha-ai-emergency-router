@@ -11,6 +11,11 @@ import {
   sortHospitalAlerts,
   validateReportText,
 } from './hospitalRouter.ts';
+import {
+  extractOsrmRouteLatLngs,
+  parseOverpassHospitals,
+  type OverpassElement,
+} from './osmRouting.ts';
 import type { HospitalAlert } from './types.ts';
 
 test('validates emergency report text', () => {
@@ -28,23 +33,117 @@ test('generates 7 Bengaluru simulated hospitals with stable deterministic beds w
     assert.ok(h.available_beds >= 1);
     assert.ok(h.lat > 12.8 && h.lat < 13.2);
     assert.ok(h.lng > 77.4 && h.lng < 77.8);
+    assert.equal(h.source, 'fallback');
   }
 });
 
-test('ranks cardiac-capable hospital above trauma-only hospital for cardiac emergency', () => {
+test('parses Overpass nodes and ways, deduplicates nearby entries, and attaches simulated beds/specialties', () => {
+  const elements: OverpassElement[] = [
+    {
+      type: 'node',
+      id: 101,
+      lat: 12.975,
+      lon: 77.598,
+      tags: {
+        name: 'Bengaluru Heart Institute',
+        emergency: 'yes',
+        'addr:suburb': 'Shivajinagar',
+        phone: '+91 80 1234 5678',
+      },
+    },
+    {
+      // Duplicate way for same hospital within 100m
+      type: 'way',
+      id: 202,
+      center: { lat: 12.9752, lon: 77.5982 },
+      tags: {
+        name: 'Bengaluru Heart Institute',
+      },
+    },
+    {
+      // Unnamed polygon should be skipped
+      type: 'way',
+      id: 303,
+      center: { lat: 12.972, lon: 77.595 },
+      tags: { amenity: 'hospital' },
+    },
+    {
+      // Way > 10 km away should be excluded
+      type: 'node',
+      id: 404,
+      lat: 13.15,
+      lon: 77.75,
+      tags: { name: 'Far Away Hospital' },
+    },
+    {
+      type: 'way',
+      id: 505,
+      center: { lat: 12.968, lon: 77.602 },
+      tags: {
+        name: 'City Trauma Hospital',
+        'addr:neighbourhood': 'Richmond Town',
+      },
+    },
+  ];
+
+  const parsed = parseOverpassHospitals(
+    elements,
+    DEFAULT_BENGALURU_COORDS.lat,
+    DEFAULT_BENGALURU_COORDS.lng,
+    10,
+    'test-salt',
+  );
+
+  assert.equal(parsed.length, 2);
+  const heart = parsed.find((h) => h.name === 'Bengaluru Heart Institute');
+  assert.ok(heart);
+  assert.equal(heart.source, 'osm');
+  assert.equal(heart.neighborhood, 'Shivajinagar');
+  assert.equal(heart.osm_tags?.emergency, 'yes');
+  assert.ok(heart.specialties.includes('cardiac'));
+  assert.ok(heart.available_beds >= 1 && heart.available_beds <= 8);
+});
+
+test('converts OSRM GeoJSON [lng, lat] coordinates to Leaflet [lat, lng]', () => {
+  const latLngs = extractOsrmRouteLatLngs([
+    [77.5946, 12.9716],
+    [77.6012, 12.9781],
+  ]);
+  assert.deepEqual(latLngs, [
+    [12.9716, 77.5946],
+    [12.9781, 77.6012],
+  ]);
+});
+
+test('ranks hospitals by OSRM ETA, simulated specialty match, and simulated beds', () => {
   const hospitals = getSimulatedHospitalsForSession(() => 0.5);
+  const osrmMetrics: Record<string, { distance_km: number; eta_minutes: number }> = {};
+  for (const h of hospitals) {
+    osrmMetrics[h.id] = { distance_km: 3.4, eta_minutes: 9 };
+  }
+
   const ranked = rankHospitals(
     hospitals,
     DEFAULT_BENGALURU_COORDS.lat,
     DEFAULT_BENGALURU_COORDS.lng,
     { required_specialty: 'Cardiac', severity: 'critical' },
+    osrmMetrics,
   );
 
   assert.equal(ranked[0].specialty_matched, true);
+  assert.equal(ranked[0].routing_source, 'osrm');
+  assert.equal(ranked[0].eta_minutes, 9);
   assert.ok(ranked[0].hospital.specialties.includes('cardiac'));
-  assert.ok(ranked[0].distance_km > 0);
-  assert.ok(ranked[0].eta_minutes >= 3);
-  assert.ok(ranked[0].why_this_hospital.includes('Cardiac ready'));
+  assert.ok(ranked[0].why_this_hospital.includes('(Simulated)'));
+
+  const singleBedHospital = { ...hospitals[0], available_beds: 1 };
+  const singleRanked = rankHospitals(
+    [singleBedHospital],
+    DEFAULT_BENGALURU_COORDS.lat,
+    DEFAULT_BENGALURU_COORDS.lng,
+    { required_specialty: 'Trauma', severity: 'serious' },
+  );
+  assert.ok(singleRanked[0].why_this_hospital.includes('1 bed (Simulated)'));
 });
 
 test('calculates reasonable Bengaluru Haversine distance and ETA', () => {

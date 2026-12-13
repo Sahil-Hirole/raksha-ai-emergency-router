@@ -28,6 +28,12 @@ import {
   validateReportText,
 } from '../lib/hospitalRouter.ts';
 import {
+  fetchNearbyOverpassHospitals,
+  fetchOsrmRouteGeometry,
+  fetchOsrmRouteMatrix,
+  type OsrmMetrics,
+} from '../lib/osmRouting.ts';
+import {
   LANGUAGE_OPTIONS,
   SAMPLE_REPORTS,
   STATIC_FIRST_AID_GUIDES,
@@ -39,6 +45,7 @@ import type {
   FirstAidTopic,
   FlowStep,
   HospitalAlert,
+  HospitalDataSource,
   LanguageCode,
   TriageRecord,
 } from '../lib/types.ts';
@@ -119,10 +126,22 @@ export const PhoneFlow: React.FC<PhoneFlowProps> = ({
   const [triageError, setTriageError] = useState<string | null>(null);
   const [triageResult, setTriageResult] = useState<TriageRecord | null>(null);
 
-  // Step 4: Hospitals & Geolocation
-  const [hospitals] = useState<BengaluruHospital[]>(() =>
+  // Step 4: Live Overpass Hospitals, OSRM Routing & Geolocation
+  const [hospitals, setHospitals] = useState<BengaluruHospital[]>(() =>
     getSimulatedHospitalsForSession(),
   );
+  const [hospitalSource, setHospitalSource] = useState<HospitalDataSource>('fallback');
+  const [isLoadingHospitals, setIsLoadingHospitals] = useState(false);
+  const [hospitalLoadError, setHospitalLoadError] = useState<string | null>(null);
+  const [routingError, setRoutingError] = useState<string | null>(null);
+  const [osrmMetricsById, setOsrmMetricsById] = useState<Record<string, OsrmMetrics>>({});
+  const [selectedRouteGeometry, setSelectedRouteGeometry] = useState<[number, number][] | null>(
+    null,
+  );
+  const [isRoutingGeometry, setIsRoutingGeometry] = useState(false);
+  const [hospitalLookupNonce, setHospitalLookupNonce] = useState(0);
+  const routeGeomCacheRef = useRef<Record<string, [number, number][]>>({});
+
   const [userCoords, setUserCoords] = useState<Coordinates>(DEFAULT_BENGALURU_COORDS);
   const [geoStatus, setGeoStatus] = useState<'default' | 'locating' | 'gps'>('default');
   const [selectedHospitalId, setSelectedHospitalId] = useState<string>('');
@@ -186,41 +205,112 @@ export const PhoneFlow: React.FC<PhoneFlowProps> = ({
     return () => window.removeEventListener('devicemotion', handleMotion);
   }, [shakeEnabled, step]);
 
-  // Request browser geolocation when entering Hospitals step
+  // Resolve Geolocation -> fetch Overpass 10 km hospitals -> fetch OSRM driving table
   useEffect(() => {
     if (step !== 'hospitals') return;
-    if (!('geolocation' in navigator)) {
-      setGeoStatus('default');
-      return;
-    }
 
-    setGeoStatus('locating');
-    navigator.geolocation.getCurrentPosition(
-      (pos) => {
-        setUserCoords({
-          lat: pos.coords.latitude,
-          lng: pos.coords.longitude,
-        });
-        setGeoStatus('gps');
-      },
-      () => {
-        setUserCoords(DEFAULT_BENGALURU_COORDS);
-        setGeoStatus('default');
-      },
-      { enableHighAccuracy: true, timeout: 4500 },
-    );
-  }, [step]);
+    let cancelled = false;
+
+    const resolveLocation = (): Promise<{ coords: Coordinates; status: 'gps' | 'default' }> => {
+      if (typeof navigator === 'undefined' || !('geolocation' in navigator)) {
+        return Promise.resolve({ coords: DEFAULT_BENGALURU_COORDS, status: 'default' });
+      }
+      return new Promise((resolve) => {
+        navigator.geolocation.getCurrentPosition(
+          (pos) =>
+            resolve({
+              coords: { lat: pos.coords.latitude, lng: pos.coords.longitude },
+              status: 'gps',
+            }),
+          () => resolve({ coords: DEFAULT_BENGALURU_COORDS, status: 'default' }),
+          { enableHighAccuracy: true, timeout: 4500 },
+        );
+      });
+    };
+
+    const loadNearbyHospitals = async () => {
+      setGeoStatus('locating');
+      setIsLoadingHospitals(true);
+      setHospitalLoadError(null);
+      setRoutingError(null);
+      setSelectedRouteGeometry(null);
+      setSelectedHospitalId('');
+
+      const loc = await resolveLocation();
+      if (cancelled) return;
+
+      setUserCoords(loc.coords);
+      setGeoStatus(loc.status);
+
+      let candidateHospitals: BengaluruHospital[] = [];
+      try {
+        const liveHospitals = await fetchNearbyOverpassHospitals(
+          loc.coords.lat,
+          loc.coords.lng,
+          10000,
+        );
+        if (cancelled) return;
+        candidateHospitals = liveHospitals;
+        setHospitals(liveHospitals);
+        setHospitalSource('osm');
+      } catch (err) {
+        if (cancelled) return;
+        candidateHospitals = getSimulatedHospitalsForSession();
+        setHospitals(candidateHospitals);
+        setHospitalSource('fallback');
+        setHospitalLoadError(
+          err instanceof Error
+            ? `Live OpenStreetMap Overpass lookup failed (${err.message}). Showing simulated Bengaluru fallback hospitals.`
+            : 'Live OpenStreetMap Overpass lookup failed. Showing simulated Bengaluru fallback hospitals.',
+        );
+      }
+
+      try {
+        const metrics = await fetchOsrmRouteMatrix(loc.coords, candidateHospitals);
+        if (cancelled) return;
+        setOsrmMetricsById(metrics);
+      } catch (err) {
+        if (cancelled) return;
+        setOsrmMetricsById({});
+        setRoutingError(
+          err instanceof Error
+            ? `OSRM road ETA unavailable (${err.message}). Using estimated travel times.`
+            : 'OSRM road ETA unavailable. Using estimated travel times.',
+        );
+      } finally {
+        if (!cancelled) {
+          setIsLoadingHospitals(false);
+        }
+      }
+    };
+
+    loadNearbyHospitals();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [step, hospitalLookupNonce]);
 
   const rankedHospitals = useMemo(() => {
     if (!triageResult) return [];
-    return rankHospitals(hospitals, userCoords.lat, userCoords.lng, triageResult);
-  }, [hospitals, triageResult, userCoords]);
+    return rankHospitals(
+      hospitals,
+      userCoords.lat,
+      userCoords.lng,
+      triageResult,
+      osrmMetricsById,
+    );
+  }, [hospitals, triageResult, userCoords, osrmMetricsById]);
 
   useEffect(() => {
-    if (rankedHospitals.length > 0 && !selectedHospitalId) {
+    if (
+      !isLoadingHospitals &&
+      rankedHospitals.length > 0 &&
+      !rankedHospitals.some((r) => r.hospital.id === selectedHospitalId)
+    ) {
       setSelectedHospitalId(rankedHospitals[0].hospital.id);
     }
-  }, [rankedHospitals, selectedHospitalId]);
+  }, [isLoadingHospitals, rankedHospitals, selectedHospitalId]);
 
   const selectedHospital = useMemo(() => {
     return (
@@ -229,6 +319,49 @@ export const PhoneFlow: React.FC<PhoneFlowProps> = ({
       null
     );
   }, [rankedHospitals, selectedHospitalId]);
+
+  // Fetch full OSRM road route polyline when the selected hospital changes
+  useEffect(() => {
+    if (step !== 'hospitals' || isLoadingHospitals || !selectedHospital) return;
+
+    const target = selectedHospital.hospital;
+    const cacheKey = `${userCoords.lat.toFixed(4)},${userCoords.lng.toFixed(4)}->${target.id}`;
+    const cached = routeGeomCacheRef.current[cacheKey];
+    if (cached) {
+      setSelectedRouteGeometry(cached);
+      return;
+    }
+
+    let cancelled = false;
+    setIsRoutingGeometry(true);
+
+    fetchOsrmRouteGeometry(userCoords, target)
+      .then((details) => {
+        if (cancelled) return;
+        routeGeomCacheRef.current[cacheKey] = details.latLngs;
+        setSelectedRouteGeometry(details.latLngs);
+        setOsrmMetricsById((prev) => ({
+          ...prev,
+          [target.id]: {
+            distance_km: details.distance_km,
+            eta_minutes: details.eta_minutes,
+          },
+        }));
+      })
+      .catch(() => {
+        if (cancelled) return;
+        setSelectedRouteGeometry(null);
+      })
+      .finally(() => {
+        if (!cancelled) {
+          setIsRoutingGeometry(false);
+        }
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [step, isLoadingHospitals, selectedHospital?.hospital.id, userCoords]);
 
   const enableShakeToReport = async () => {
     setShakeNote(null);
@@ -905,78 +1038,177 @@ export const PhoneFlow: React.FC<PhoneFlowProps> = ({
           {step === 'hospitals' && triageResult && (
             <div className="space-y-4" data-testid="screen-hospitals">
               <div className="space-y-1">
-                <h1 className="font-display text-2xl font-bold text-[#0F172A]">
-                  {copy.hospitalsHeading}
-                </h1>
+                <div className="flex items-start justify-between gap-2">
+                  <h1 className="font-display text-2xl font-bold text-[#0F172A]">
+                    {copy.hospitalsHeading}
+                  </h1>
+                  <button
+                    type="button"
+                    disabled={isLoadingHospitals}
+                    onClick={() => setHospitalLookupNonce((n) => n + 1)}
+                    className="min-h-[36px] px-2.5 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 disabled:opacity-50 text-[11px] font-semibold text-[#0F172A] inline-flex items-center gap-1 shrink-0 cursor-pointer"
+                  >
+                    <RefreshCw
+                      className={`w-3.5 h-3.5 ${isLoadingHospitals ? 'animate-spin' : ''}`}
+                      aria-hidden="true"
+                    />
+                    Refresh
+                  </button>
+                </div>
                 <p className="text-xs text-slate-600 flex items-center gap-1.5 flex-wrap">
                   <MapPin className="w-3.5 h-3.5 text-[#E11D48]" aria-hidden="true" />
                   <span>
-                    {geoStatus === 'gps'
-                      ? 'Using your GPS location'
-                      : 'Using default Bengaluru location (MG Road)'}
+                    {geoStatus === 'locating'
+                      ? 'Detecting your GPS location...'
+                      : geoStatus === 'gps'
+                        ? 'Using your GPS location'
+                        : 'Using fallback: Central Bengaluru (MG Road)'}
                   </span>
                   <span aria-hidden="true">·</span>
-                  <span>{copy.simulatedNote}</span>
+                  <span>
+                    {hospitalSource === 'osm'
+                      ? 'Real OSM hospitals (10 km)'
+                      : 'Simulated fallback list'}
+                  </span>
+                  <span aria-hidden="true">·</span>
+                  <span>Beds &amp; specialty match: Simulated</span>
                 </p>
               </div>
 
-              <LeafletRouteMap
-                userCoords={userCoords}
-                rankedHospitals={rankedHospitals}
-                selectedHospitalId={selectedHospital?.hospital.id ?? ''}
-                onSelectHospital={setSelectedHospitalId}
-              />
+              {isLoadingHospitals && (
+                <div
+                  data-testid="hospitals-loading"
+                  className="bg-white rounded-2xl border border-slate-200 p-5 space-y-3"
+                >
+                  <div className="flex items-center gap-2 text-xs font-semibold text-[#0F172A]">
+                    <RefreshCw className="w-4 h-4 animate-spin text-[#E11D48]" aria-hidden="true" />
+                    Searching OpenStreetMap hospitals within 10 km &amp; calculating OSRM road ETAs...
+                  </div>
+                  <div className="h-36 w-full bg-slate-100 rounded-xl animate-pulse" />
+                  <div className="h-16 w-full bg-slate-100 rounded-xl animate-pulse" />
+                </div>
+              )}
 
-              {/* Top 3 Ranked Hospitals */}
-              <div className="space-y-2.5" data-testid="top-3-hospitals">
-                {rankedHospitals.slice(0, 3).map((item, idx) => {
-                  const isSelected = selectedHospital?.hospital.id === item.hospital.id;
-                  return (
-                    <button
-                      key={item.hospital.id}
-                      type="button"
-                      onClick={() => setSelectedHospitalId(item.hospital.id)}
-                      className={`w-full text-left rounded-2xl border p-3.5 transition-colors space-y-1.5 ${
-                        isSelected
-                          ? 'bg-rose-50/70 border-[#E11D48]'
-                          : 'bg-white border-slate-200 hover:bg-slate-50'
-                      }`}
-                    >
-                      <div className="flex items-start justify-between gap-2">
-                        <div>
-                          <span className="text-xs font-mono font-bold text-[#E11D48]">
-                            #{idx + 1} Recommended
-                          </span>
-                          <h2 className="text-sm font-bold text-[#0F172A]">
-                            {item.hospital.name}
-                          </h2>
-                        </div>
-                        <div className="text-right shrink-0">
-                          <span className="block text-sm font-mono tabular-nums font-bold text-[#0F172A]">
-                            {item.eta_minutes} min
-                          </span>
-                          <span className="block text-[11px] font-mono tabular-nums text-slate-500">
-                            {item.distance_km.toFixed(1)} km · {item.hospital.available_beds} beds
-                          </span>
-                        </div>
-                      </div>
-                      <p className="text-xs text-slate-700">
-                        <strong className="font-semibold">Why this hospital:</strong>{' '}
-                        {item.why_this_hospital}
-                      </p>
-                    </button>
-                  );
-                })}
-              </div>
+              {!isLoadingHospitals && (hospitalLoadError || routingError) && (
+                <div
+                  role="alert"
+                  data-testid="hospitals-fallback-banner"
+                  className="rounded-xl border border-amber-200 bg-amber-50 p-3 space-y-2 text-xs text-amber-950"
+                >
+                  <div className="flex items-start gap-2">
+                    <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5 text-amber-700" aria-hidden="true" />
+                    <p className="leading-snug">
+                      {hospitalLoadError || routingError}
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setHospitalLookupNonce((n) => n + 1)}
+                    className="min-h-[34px] px-3 rounded-lg bg-[#0F172A] text-white text-[11px] font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+                  >
+                    <RefreshCw className="w-3 h-3" aria-hidden="true" />
+                    Retry Live Lookup
+                  </button>
+                </div>
+              )}
 
-              <button
-                type="button"
-                onClick={() => setStep('alerts')}
-                className="w-full min-h-[56px] rounded-2xl bg-[#0F172A] hover:bg-slate-800 text-white font-bold text-base inline-flex items-center justify-center gap-2 cursor-pointer"
-              >
-                {copy.nextAlertsBtn}
-                <ArrowRight className="w-5 h-5" aria-hidden="true" />
-              </button>
+              {!isLoadingHospitals && (
+                <>
+                  <LeafletRouteMap
+                    userCoords={userCoords}
+                    rankedHospitals={rankedHospitals}
+                    selectedHospitalId={selectedHospital?.hospital.id ?? ''}
+                    routeGeometry={selectedRouteGeometry}
+                    isRouting={isRoutingGeometry}
+                    onSelectHospital={setSelectedHospitalId}
+                  />
+
+                  {/* Top 3 Ranked Hospitals */}
+                  <div className="space-y-2.5" data-testid="top-3-hospitals">
+                    {rankedHospitals.slice(0, 3).map((item, idx) => {
+                      const isSelected = selectedHospital?.hospital.id === item.hospital.id;
+                      const osmEmergency = item.hospital.osm_tags?.emergency;
+                      const osmPhone =
+                        item.hospital.osm_tags?.phone ||
+                        item.hospital.osm_tags?.['contact:phone'];
+
+                      return (
+                        <button
+                          key={item.hospital.id}
+                          type="button"
+                          onClick={() => setSelectedHospitalId(item.hospital.id)}
+                          className={`w-full text-left rounded-2xl border p-3.5 transition-colors space-y-1.5 cursor-pointer ${
+                            isSelected
+                              ? 'bg-rose-50/70 border-[#E11D48]'
+                              : 'bg-white border-slate-200 hover:bg-slate-50'
+                          }`}
+                        >
+                          <div className="flex items-start justify-between gap-2">
+                            <div className="min-w-0">
+                              <span className="text-xs font-mono font-bold text-[#E11D48] block">
+                                #{idx + 1} Recommended ·{' '}
+                                {item.hospital.source === 'osm' ? 'OSM Live' : 'Simulated Fallback'}
+                              </span>
+                              <h2 className="text-sm font-bold text-[#0F172A] leading-snug">
+                                {item.hospital.name}
+                              </h2>
+                              <p className="text-[11px] text-slate-500">
+                                {item.hospital.neighborhood}
+                                {osmEmergency ? ` · ER: ${osmEmergency}` : ''}
+                                {osmPhone ? ` · ${osmPhone}` : ''}
+                              </p>
+                            </div>
+                            <div className="text-right shrink-0">
+                              <span className="block text-sm font-mono tabular-nums font-bold text-[#0F172A]">
+                                {item.eta_minutes} min
+                              </span>
+                              <span className="block text-[11px] font-mono tabular-nums text-slate-500">
+                                {item.distance_km.toFixed(1)} km ·{' '}
+                                {item.routing_source === 'osrm' ? 'OSRM' : 'Est.'}
+                              </span>
+                            </div>
+                          </div>
+
+                          <div className="text-[11px] text-slate-600 flex flex-wrap items-center gap-x-2 gap-y-0.5">
+                            <span>
+                              Specialty:{' '}
+                              <strong className="text-[#0F172A]">
+                                {item.specialty_matched
+                                  ? `${triageResult.required_specialty} ready`
+                                  : 'General ER'}
+                              </strong>{' '}
+                              (Simulated)
+                            </span>
+                            <span aria-hidden="true">·</span>
+                            <span>
+                              Beds:{' '}
+                              <strong className="text-[#0F172A]">
+                                {item.hospital.available_beds} open
+                              </strong>{' '}
+                              (Simulated)
+                            </span>
+                          </div>
+
+                          <p className="text-xs text-slate-700">
+                            <strong className="font-semibold">Why this hospital:</strong>{' '}
+                            {item.why_this_hospital}
+                          </p>
+                        </button>
+                      );
+                    })}
+                  </div>
+
+                  <button
+                    type="button"
+                    disabled={!selectedHospital}
+                    onClick={() => setStep('alerts')}
+                    className="w-full min-h-[56px] rounded-2xl bg-[#0F172A] hover:bg-slate-800 disabled:bg-slate-400 text-white font-bold text-base inline-flex items-center justify-center gap-2 cursor-pointer"
+                  >
+                    {copy.nextAlertsBtn}
+                    <ArrowRight className="w-5 h-5" aria-hidden="true" />
+                  </button>
+                </>
+              )}
             </div>
           )}
 

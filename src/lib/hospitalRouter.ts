@@ -131,6 +131,7 @@ export function getSimulatedHospitalsForSession(
       lng: seed.lng,
       specialties: [...seed.specialties],
       available_beds,
+      source: 'fallback',
     };
   });
 
@@ -238,41 +239,49 @@ function specialtyMatches(hospitalSpecialties: string[], requiredSpecialty: stri
 }
 
 /**
- * Ranks Bengaluru hospitals by distance, specialty match, and simulated bed availability.
+ * Ranks hospitals by ETA (OSRM when available, else estimated), simulated specialty match,
+ * and simulated bed availability.
  */
 export function rankHospitals(
   hospitals: BengaluruHospital[],
   userLat: number,
   userLng: number,
   triage: Pick<TriageResult, 'required_specialty' | 'severity'>,
+  osrmMetricsById: Record<string, { distance_km: number; eta_minutes: number }> = {},
 ): RankedHospital[] {
   const results = hospitals.map((hospital): RankedHospital => {
-    const distance_km = haversineDistanceKm(userLat, userLng, hospital.lat, hospital.lng);
-    const eta_minutes = estimateEtaMinutes(distance_km);
+    const osrm = osrmMetricsById[hospital.id];
+    const distance_km =
+      osrm?.distance_km ?? haversineDistanceKm(userLat, userLng, hospital.lat, hospital.lng);
+    const eta_minutes = osrm?.eta_minutes ?? estimateEtaMinutes(distance_km);
+    const routing_source = osrm ? 'osrm' : 'estimated';
+
     const matched = specialtyMatches(hospital.specialties, triage.required_specialty);
 
-    // Distance score (0..45): closer hospitals score higher
-    const distanceScore = Math.max(0, 45 - distance_km * 4.5);
+    // ETA score (0..45): shorter road ETA scores higher
+    const etaScore = Math.max(0, 45 - eta_minutes * 1.5);
 
-    // Specialty score (0..40): exact specialty match strongly preferred
+    // Simulated specialty match score (0..40)
     const specialtyScore = matched ? 40 : 12;
 
-    // Bed availability score (0..15)
+    // Simulated bed availability score (0..15)
     const bedScore =
       hospital.available_beds <= 0
         ? 0
         : Math.min(15, 5 + hospital.available_beds * 2);
 
-    const score = Math.round(distanceScore + specialtyScore + bedScore);
+    const score = Math.round(etaScore + specialtyScore + bedScore);
 
     const whyParts: string[] = [];
     whyParts.push(
       matched
-        ? `${triage.required_specialty} ready`
-        : 'General emergency care',
+        ? `${triage.required_specialty} ready (Simulated)`
+        : 'General emergency care (Simulated)',
     );
-    whyParts.push(`${hospital.available_beds} simulated beds open`);
-    whyParts.push(`${distance_km.toFixed(1)} km away`);
+    whyParts.push(
+      `${hospital.available_beds} ${hospital.available_beds === 1 ? 'bed' : 'beds'} (Simulated)`,
+    );
+    whyParts.push(`${eta_minutes} min / ${distance_km.toFixed(1)} km`);
 
     return {
       hospital,
@@ -281,11 +290,13 @@ export function rankHospitals(
       score,
       specialty_matched: matched,
       why_this_hospital: whyParts.join(' · '),
+      routing_source,
     };
   });
 
   return results.sort((a, b) => {
     if (b.score !== a.score) return b.score - a.score;
+    if (a.eta_minutes !== b.eta_minutes) return a.eta_minutes - b.eta_minutes;
     return a.distance_km - b.distance_km;
   });
 }

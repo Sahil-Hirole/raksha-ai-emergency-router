@@ -7,6 +7,8 @@ interface LeafletRouteMapProps {
   userCoords: Coordinates;
   rankedHospitals: RankedHospital[];
   selectedHospitalId: string;
+  routeGeometry?: [number, number][] | null;
+  isRouting?: boolean;
   onSelectHospital: (hospitalId: string) => void;
 }
 
@@ -14,6 +16,8 @@ export const LeafletRouteMap: React.FC<LeafletRouteMapProps> = ({
   userCoords,
   rankedHospitals,
   selectedHospitalId,
+  routeGeometry,
+  isRouting = false,
   onSelectHospital,
 }) => {
   const containerRef = useRef<HTMLDivElement | null>(null);
@@ -48,7 +52,7 @@ export const LeafletRouteMap: React.FC<LeafletRouteMapProps> = ({
     };
   }, []);
 
-  // Update markers and route line when selection or hospitals change
+  // Update markers and OSRM route line when selection, hospitals, or route geometry change
   useEffect(() => {
     const map = mapRef.current;
     const layerGroup = layerGroupRef.current;
@@ -77,21 +81,37 @@ export const LeafletRouteMap: React.FC<LeafletRouteMapProps> = ({
       rankedHospitals.find((r) => r.hospital.id === selectedHospitalId) ??
       rankedHospitals[0];
 
-    // Draw route polyline to selected hospital
+    const hasOsrmRoute = Array.isArray(routeGeometry) && routeGeometry.length >= 2;
+
+    // Draw OSRM road route polyline (or dashed fallback while loading / on error)
     if (selected) {
-      const routeCoords: L.LatLngExpression[] = [
-        [userCoords.lat, userCoords.lng],
-        [selected.hospital.lat, selected.hospital.lng],
-      ];
-      L.polyline(routeCoords, {
-        color: '#E11D48',
-        weight: 4,
-        opacity: 0.9,
-        dashArray: '8 6',
-      }).addTo(layerGroup);
+      if (hasOsrmRoute && routeGeometry) {
+        L.polyline(routeGeometry, {
+          color: '#FFFFFF',
+          weight: 7,
+          opacity: 0.75,
+        }).addTo(layerGroup);
+        L.polyline(routeGeometry, {
+          color: '#E11D48',
+          weight: 4.5,
+          opacity: 0.95,
+        }).addTo(layerGroup);
+        routeGeometry.forEach((pt) => boundsPoints.push(pt));
+      } else {
+        const fallbackCoords: L.LatLngExpression[] = [
+          [userCoords.lat, userCoords.lng],
+          [selected.hospital.lat, selected.hospital.lng],
+        ];
+        L.polyline(fallbackCoords, {
+          color: '#E11D48',
+          weight: 4,
+          opacity: 0.85,
+          dashArray: '8 6',
+        }).addTo(layerGroup);
+      }
     }
 
-    // Draw top 3 Bengaluru hospitals
+    // Draw top 3 ranked hospitals
     rankedHospitals.slice(0, 3).forEach((item, index) => {
       const isSelected = selected?.hospital.id === item.hospital.id;
       boundsPoints.push([item.hospital.lat, item.hospital.lng]);
@@ -123,7 +143,9 @@ export const LeafletRouteMap: React.FC<LeafletRouteMapProps> = ({
         animate: false,
       });
     }
-  }, [userCoords, rankedHospitals, selectedHospitalId, onSelectHospital]);
+  }, [userCoords, rankedHospitals, selectedHospitalId, routeGeometry, onSelectHospital]);
+
+  const hasOsrmRoute = Array.isArray(routeGeometry) && routeGeometry.length >= 2;
 
   return (
     <div
@@ -140,7 +162,13 @@ export const LeafletRouteMap: React.FC<LeafletRouteMapProps> = ({
         }}
       />
       <div className="px-3 py-2 bg-white border-t border-slate-200 flex items-center justify-between gap-2 text-[11px] text-slate-600">
-        <span>OpenStreetMap · Bengaluru Route</span>
+        <span>
+          {isRouting
+            ? 'Calculating OSRM road route...'
+            : hasOsrmRoute
+              ? 'OpenStreetMap · OSRM Road Route'
+              : 'OpenStreetMap · Direct Route Preview'}
+        </span>
         <span className="font-mono tabular-nums">
           {userCoords.lat.toFixed(4)}, {userCoords.lng.toFixed(4)}
         </span>

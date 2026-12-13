@@ -28,6 +28,10 @@ export interface Coordinates {
   lng: number;
 }
 
+export type HospitalDataSource = 'osm' | 'fallback';
+
+export type RoutingDataSource = 'osrm' | 'estimated';
+
 export interface BengaluruHospital {
   id: string;
   name: string;
@@ -36,6 +40,8 @@ export interface BengaluruHospital {
   lng: number;
   specialties: string[];
   available_beds: number;
+  source?: HospitalDataSource;
+  osm_tags?: Record<string, string>;
 }
 
 export interface RankedHospital {
@@ -45,6 +51,7 @@ export interface RankedHospital {
   score: number;
   specialty_matched: boolean;
   why_this_hospital: string;
+  routing_source: RoutingDataSource;
 }
 
 export type AlertStatus = 'incoming' | 'acknowledged';
